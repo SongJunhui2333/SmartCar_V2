@@ -33,6 +33,7 @@
  * 2022-09-21        SeekFree            first version
  ********************************************************************************************************************/
 
+#include "vofa_tuning.h"
 #include "isr.h"
 #include "main.h"
 #include "zf_common_headfile.h"
@@ -41,6 +42,12 @@ int16 encoder_data_1 = 0;
 int16 encoder_data_2 = 0;
 int16 encoder_data_3 = 0;
 int16 encoder_data_4 = 0;
+
+// 一阶低通：新采样权重，范围 (0, 1]；越小越平滑，响应越慢。
+#define SPEED_FILTER_ALPHA (0.3f)
+static float speed_filtered_l = 0.0f;
+static float speed_filtered_r = 0.0f;
+static uint8 speed_filter_initialized = 0;
 
 void CSI_IRQHandler(void)
 {
@@ -54,6 +61,9 @@ void SysTick_Handler(void)
 
 void PIT_IRQHandler(void)
 {
+    float pwm_l;
+    float pwm_r;
+
     if (pit_flag_get(PIT_CH0))
     {
         // 获取编码器读数
@@ -62,23 +72,41 @@ void PIT_IRQHandler(void)
         encoder_data_2 = -encoder_get_count(ENCODER_2);
         encoder_clear_count(ENCODER_2);
 
-        // 编码器值即为速度值
-        speed_real = encoder_data_1;
+        // 首次采样直接初始化，随后每 10 ms 独立更新左右轮滤波状态。
+        if (!speed_filter_initialized)
+        {
+            speed_filtered_l = (float)encoder_data_1;
+            speed_filtered_r = (float)encoder_data_2;
+            speed_filter_initialized = 1;
+        }
+        else
+        {
+            speed_filtered_l += SPEED_FILTER_ALPHA * ((float)encoder_data_1 - speed_filtered_l);
+            speed_filtered_r += SPEED_FILTER_ALPHA * ((float)encoder_data_2 - speed_filtered_r);
+        }
+
+        Vofa_Tuning_ApplyPending(speed_filtered_l, speed_filtered_r);
+
+        // 使用滤波速度作为 PID 反馈，原始编码器计数保持不变。
+        speed_real = speed_filtered_l;
         // PID更新
-        speed_pwm = PidLocCtrl(&speed_pid_l, speed_target - speed_real, 0.01f);
+        // 目标为零时输出归零，不继续积累积分；不表示主动制动。
+        speed_pwm = speed_target > 0.0f ? PidLocCtrl(&speed_pid_l, speed_target - speed_real, 0.01f) : 0.0f;
+        pwm_l = MAX(speed_pwm, 0);
         // 只考虑一个方向转动
         pwm_set_duty(MOTOR1_PWM, MAX(speed_pwm, 0));
         gpio_set_level(MOTOR1_DIR, MOTOR1_FORWARD_DIR_LEVEL);
-        // 编码器值即为速度值
-        speed_real = encoder_data_2;
+        // 右轮使用独立的滤波速度。
+        speed_real = speed_filtered_r;
         // PID更新
-        speed_pwm = PidLocCtrl(&speed_pid_r, speed_target - speed_real, 0.01f);
+        speed_pwm = speed_target > 0.0f ? PidLocCtrl(&speed_pid_r, speed_target - speed_real, 0.01f) : 0.0f;
+        pwm_r = MAX(speed_pwm, 0);
         // 只考虑一个方向转动
         pwm_set_duty(MOTOR2_PWM, MAX(speed_pwm, 0));
         gpio_set_level(MOTOR2_DIR, MOTOR2_FORWARD_DIR_LEVEL);
 
-        // 向上位机发送数据
-        //printf("%d, %d, %.1f\n", encoder_data_1, encoder_data_2, speed_target);
+        // 中断只保存一致快照，文本格式化与串口发送放在主循环。
+        Vofa_Tuning_Publish(speed_filtered_l, speed_filtered_r, pwm_l, pwm_r);
 
         pit_flag_clear(PIT_CH0);
     }
