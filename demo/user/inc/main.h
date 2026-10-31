@@ -1,6 +1,9 @@
 #include "img_process.h"
 #include "zf_common_headfile.h"
 
+// 1：仅测试摄像头原始灰度图；0：恢复原有行车程序。
+#define CAMERA_RAW_TEST (0)
+
 // 编码器引脚信息
 // 请确保两轮编码器前进时回传值都为正数，若回传为负请isr.c中encoder_get_count前修改正负号
 // 左轮编码器
@@ -28,9 +31,18 @@
 // 舵机参数设置
 #define SERVO_MOTOR_PWM (PWM4_MODULE2_CHA_C30) // 定义主板上舵机对应引脚
 #define SERVO_MOTOR_FREQ (50)                  // 定义主板上舵机频率  请务必注意范围 50-300
-#define SERVO_MOTOR_L_MAX (130)                // 定义主板上舵机活动范围(左打方向的极限值) 角度 自行标定
-#define SERVO_MOTOR_R_MAX (55)                 // 定义主板上舵机活动范围(右打方向的极限值) 角度 自行标定
+#define SERVO_MOTOR_L_MAX (105)                // 定义主板上舵机活动范围(左打方向的极限值) 角度 自行标定
+#define SERVO_MOTOR_R_MAX (81)                 // 定义主板上舵机活动范围(右打方向的极限值) 角度 自行标定
 #define SERVO_DIR (SERVO_MOTOR_L_MAX > SERVO_MOTOR_R_MAX ? -1.f : 1.f) // 根据左右duty的大小自动决定舵机方向
+
+// 转向前瞻区域：行号从 0 开始，向图像上方前移可增加前瞻。
+// 起始行包含、结束行不包含；保留当前已设置的参考行范围。
+#define SERVO_PREVIEW_START_ROW (MT9V03X_H / 2+30)
+#define SERVO_PREVIEW_END_ROW   (MT9V03X_H )
+
+#if (SERVO_PREVIEW_START_ROW < 0 || SERVO_PREVIEW_END_ROW > MT9V03X_H || SERVO_PREVIEW_START_ROW >= SERVO_PREVIEW_END_ROW)
+#error "Invalid servo preview row range"
+#endif
 
 // 以下宏在初步测试例程时不可更改，后面若需更改舵机算法可以自行更改
 // ------------------ 舵机占空比计算方式 ------------------

@@ -418,6 +418,33 @@
         </Group>
         <Group>
           <GroupName>code</GroupName>
+          <Files>
+            <File>
+              <FileName>track_elements.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\code\track_elements.c</FilePath>
+            </File>
+            <File>
+              <FileName>track_elements.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\code\track_elements.h</FilePath>
+            </File>
+            <File>
+              <FileName>track_elements_config.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\code\track_elements_config.h</FilePath>
+            </File>
+            <File>
+              <FileName>vofa_tuning.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\code\vofa_tuning.c</FilePath>
+            </File>
+            <File>
+              <FileName>vofa_tuning.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\code\vofa_tuning.h</FilePath>
+            </File>
+          </Files>
         </Group>
         <Group>
           <GroupName>doc</GroupName>

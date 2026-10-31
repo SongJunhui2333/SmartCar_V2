@@ -1,0 +1,256 @@
+#include "vofa_tuning.h"
+#include "pid.h"
+#include "track_elements.h"
+#include <stdlib.h>
+
+/* Software validation bound, not a mechanically validated gain range. */
+#define VOFA_GAIN_MAX   (10000.0f)
+#define VOFA_TARGET_MAX (1000.0f)
+#define VOFA_LINE_SIZE  (64U)
+#define VOFA_CHANNELS   (7U)
+#define VOFA_SEND_US    (20000U)
+
+typedef struct
+{
+    float kp;
+    float ki;
+    float kd;
+} tuning_params_t;
+
+/* All tuning/telemetry operations now run in main, never in the motor ISR. */
+static tuning_params_t requested;
+static tuning_params_t pending;
+static uint8 pending_valid;
+static uint8 applied_event;
+static float sample[VOFA_CHANNELS];
+static uint8 sample_ready;
+static uint32 last_send_us;
+static char command_line[VOFA_LINE_SIZE];
+static uint32 command_length;
+static uint8 discard_line;
+
+void Vofa_Tuning_Init(void)
+{
+    requested.kp = servo_pid.kp;
+    requested.ki = servo_pid.ki;
+    requested.kd = servo_pid.kd;
+    pending_valid = 0;
+    applied_event = 0;
+    sample_ready = 0;
+    last_send_us = timer_get(GPT_TIM_1);
+    command_length = 0;
+    discard_line = 0;
+}
+
+/* Called immediately before Servo_Pid_Ctrl on the next processed image. */
+void Vofa_Tuning_ApplyPending(void)
+{
+    if (!pending_valid)
+    {
+        return;
+    }
+    pending_valid = 0;
+    servo_KP = pending.kp;
+    servo_KI = pending.ki;
+    servo_KD = pending.kd;
+    if (servo_pid.kp != servo_KP || servo_pid.ki != servo_KI || servo_pid.kd != servo_KD)
+    {
+        /* Reset I/D history on gain changes, retaining the calibrated offset bound. */
+        Servo_Pid_Init(servo_pid.outmax);
+    }
+    applied_event = 1;
+}
+
+/* Same-frame preview-region means: error and left/right column coordinates. */
+void Vofa_Tuning_Publish(float mid_error, float left_edge, float right_edge, float servo_angle)
+{
+    sample[0] = mid_error;
+    sample[1] = left_edge;
+    sample[2] = right_edge;
+    sample[3] = servo_angle;
+    sample[4] = servo_pid.kp;
+    sample[5] = servo_pid.ki;
+    sample[6] = servo_pid.kd;
+    sample_ready = 1;
+}
+
+static char *skip_spaces(char *text)
+{
+    while (*text == ' ' || *text == '\t')
+    {
+        ++text;
+    }
+    return text;
+}
+
+/* Update both motors' common target atomically; never change the tuned gains. */
+static void set_motor_target(float target)
+{
+    uint8 restart = target > 0.0f && speed_target == 0.0f;
+    uint32 state = interrupt_global_disable();
+    if (target == 0.0f || speed_target == 0.0f)
+    {
+        Pid_Param_Init(&speed_pid_l, speed_pid_l.kp, speed_pid_l.ki, speed_pid_l.kd,
+                       speed_pid_l.imax, speed_pid_l.outmax);
+        Pid_Param_Init(&speed_pid_r, speed_pid_r.kp, speed_pid_r.ki, speed_pid_r.kd,
+                       speed_pid_r.imax, speed_pid_r.outmax);
+    }
+    speed_target = target;
+    interrupt_global_enable(state);
+    /* Reset on an explicit restart even if no camera frame observed target=0. */
+    if (restart) TrackElements_Init();
+}
+
+void Vofa_Tuning_StopMotors(void)
+{
+    set_motor_target(0.0f);
+    /* The next 10 ms motor tick writes zero PWM. This is not active braking. */
+    printf("# STOP\n");
+}
+
+static void process_command(char *line)
+{
+    tuning_params_t next = requested;
+    char *name = skip_spaces(line);
+    char *end = name + strlen(name);
+    char *value_text;
+    char *number_end;
+    float value;
+
+    while (end > name && (end[-1] == ' ' || end[-1] == '\t'))
+    {
+        *--end = '\0';
+    }
+    if (!*name)
+    {
+        return;
+    }
+    if (!strcmp(name, "get"))
+    {
+        printf("# SERVO kp=%.6f ki=%.6f kd=%.6f\n", servo_pid.kp, servo_pid.ki, servo_pid.kd);
+        return;
+    }
+    if (!strcmp(name, "elements"))
+    {
+        const track_elements_status_t *elements = TrackElements_Status();
+        printf("# ELEMENT state=%u side=%u zebra=%u present=%u stop=%u timeout=%u\n",
+               (unsigned)elements->ring_state, (unsigned)elements->ring_side,
+               (unsigned)elements->zebra_count, (unsigned)elements->zebra_present,
+               (unsigned)elements->stop_requested, (unsigned)elements->ring_timeouts);
+        return;
+    }
+    if (!strcmp(name, "stop"))
+    {
+        Vofa_Tuning_StopMotors();
+        return;
+    }
+    end = strpbrk(name, ":=");
+    if (!end)
+    {
+        goto invalid;
+    }
+    *end = '\0';
+    value_text = skip_spaces(end + 1);
+    while (end > name && (end[-1] == ' ' || end[-1] == '\t'))
+    {
+        *--end = '\0';
+    }
+    value = strtof(value_text, &number_end);
+    /* The range comparison also rejects NaN and infinity. */
+    if (number_end == value_text || *skip_spaces(number_end) ||
+        !(value >= 0.0f && value <= VOFA_GAIN_MAX))
+    {
+        goto invalid;
+    }
+    if (!strcmp(name, "target"))
+    {
+        if (value > VOFA_TARGET_MAX)
+        {
+            goto invalid;
+        }
+        set_motor_target(value);
+        printf("# TARGET_SET\n");
+        return;
+    }
+    if (!strcmp(name, "kp") || !strcmp(name, "servo_kp"))
+    {
+        next.kp = value;
+    }
+    else if (!strcmp(name, "ki") || !strcmp(name, "servo_ki"))
+    {
+        next.ki = value;
+    }
+    else if (!strcmp(name, "kd") || !strcmp(name, "servo_kd"))
+    {
+        next.kd = value;
+    }
+    else
+    {
+        goto invalid;
+    }
+    requested = next;
+    pending = next;
+    pending_valid = 1;
+    printf("# QUEUED\n");
+    return;
+
+invalid:
+    printf("# ERR command or range\n");
+}
+
+void Vofa_Tuning_Poll(void)
+{
+    uint8 received[DEBUG_RING_BUFFER_LEN];
+    uint32 length;
+    uint32 i;
+    uint32 state;
+    uint32 now_us;
+
+    /* Only RX FIFO access crosses the UART interrupt/main boundary. */
+    state = interrupt_global_disable();
+    length = debug_read_ring_buffer(received, sizeof(received));
+    interrupt_global_enable(state);
+    for (i = 0; i < length; ++i)
+    {
+        uint8 byte = received[i];
+        if (byte == ';' || byte == '\n' || byte == '\r')
+        {
+            if (discard_line)
+            {
+                printf("# ERR line too long or invalid byte\n");
+            }
+            else if (command_length)
+            {
+                command_line[command_length] = '\0';
+                process_command(command_line);
+            }
+            command_length = 0;
+            discard_line = 0;
+        }
+        else if (!discard_line)
+        {
+            if ((byte < 32 && byte != '\t') || byte > 126 ||
+                command_length >= sizeof(command_line) - 1)
+            {
+                discard_line = 1;
+            }
+            else
+            {
+                command_line[command_length++] = (char)byte;
+            }
+        }
+    }
+    if (applied_event)
+    {
+        applied_event = 0;
+        printf("# APPLIED\n");
+    }
+    now_us = timer_get(GPT_TIM_1);
+    if (sample_ready && (uint32)(now_us - last_send_us) >= VOFA_SEND_US)
+    {
+        last_send_us = now_us;
+        sample_ready = 0;
+        printf("track:%.1f,%.1f,%.1f,%.2f,%.6f,%.6f,%.6f\n",
+               sample[0], sample[1], sample[2], sample[3], sample[4], sample[5], sample[6]);
+    }
+}

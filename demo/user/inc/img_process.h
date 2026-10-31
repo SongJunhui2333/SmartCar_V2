@@ -2,11 +2,22 @@
 #define _IMG_PROCESS_H_
 #include "zf_common_headfile.h"
 
-void get_hist_gram(unsigned char* _img,
+// 单位：188×120 原图像素。扫线先局部搜索，失败再按最近赛道宽度扩大范围。
+#define IMG_EDGE_SEED_SEARCH_PX       12
+// 对侧缺线时，仅过滤超过 60 px 的极大跨越；不再以 12 px 吞掉普通 A 跳变。
+// 本行被标缺线也继续扫后续行，估计中线不回画面中心。
+#define IMG_EDGE_UNPAIRED_STEP_PX     60
+
+#if IMG_EDGE_SEED_SEARCH_PX < 1 || IMG_EDGE_SEED_SEARCH_PX > 254 || \
+    IMG_EDGE_UNPAIRED_STEP_PX < 1 || IMG_EDGE_UNPAIRED_STEP_PX > 254
+#error "Invalid edge tracking configuration"
+#endif
+
+void get_hist_gram(const unsigned char* _img,
 				   const unsigned short _rows, 
 				   const unsigned short _cols, 
-				   short* _hist_gram);
-unsigned char get_threshold_otsu(const short* _hist_gram);
+				   uint32_t* _hist_gram);
+unsigned char get_threshold_otsu(const uint32_t* _hist_gram);
 void binaryzation_process(unsigned char* _img, 
 						  const unsigned short _rows, 
 						  const unsigned short _cols, 
