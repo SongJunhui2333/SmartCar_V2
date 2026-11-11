@@ -2,7 +2,7 @@
 
 // 电机PID初始化参数
 float speed_KP = 70.0, speed_KI = 200, speed_KD = 0.0, speed_IMAX = 5000.0, speed_OUTMAX = 5000.0;
-volatile float speed_target = 30.0;
+volatile float speed_target = 40.0;
 float speed_real = 0.0;
 float speed_pwm = 0.0;
 

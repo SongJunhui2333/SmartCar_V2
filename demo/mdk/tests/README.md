@@ -1,31 +1,89 @@
-# 图像元素离线回归
+# 图像元素与直接打角离线回归
 
-`track_elements_test.c` 使用实际的 `demo/code/track_elements.c`，环岛和斑马线场景还先运行实际的 `demo/user/src/img_process.c` 中的扫线函数。模拟图像用于检查软件行为，不代表真实赛道识别效果。
+当前版本为直接 V 入环：单侧 V 位置连续确认 2 帧后 S=0→2（CIRCLE）→4（EXIT）→5（GUIDE）→0；关闭 A 识别与几何入口，不经过 CHECK。V 阈值 >20，扫描上沿 34%（120 行图像 y=40..117），取消 65% 门槛。原始三条线只读，持续打角和出口行程门控继续保留。
 
-从 `demo/mdk` 使用可用的主机 C 编译器构建，例如 GCC：
+2026-11-04 回归：20,275 帧元素检查、2,034 次原扫线检查通过。覆盖 V 请求与完成、启动/斑马线门控、持续 V 不重复触发、冷却与重新武装、平滑普通弯道、图像与三条线逐字节不变、停止重启、计时回绕、数组哨兵和 20,000 帧随机输入。
+
+主机编译示例（可用 GCC；本机验证使用已存在的 TinyCC）：
 
 ```powershell
-gcc -std=c99 -Wall -Wextra -Werror -I../code -Itests/native_stub -I../user/inc tests/track_elements_test.c ../code/track_elements.c ../user/src/img_process.c -o "$env:TEMP/track_elements_test.exe"
+gcc -std=c99 -Wall -Werror -I../code -Itests/native_stub -I../user/inc tests/track_elements_test.c ../code/track_elements.c ../user/src/img_process.c -o "$env:TEMP/track_elements_test.exe"
 & "$env:TEMP/track_elements_test.exe"
-```
-
-2026-10-31 使用临时便携 TinyCC 0.9.27，`-std=c99 -Wall -Werror`，直接编译当前生产源码：元素回归 `PASS`、20,164 帧检查；连续边线回归 `PASS`、2,034 次带哨兵的提取检查。A 阈值为用户当前设置的 30；主元素场景继续使用 60 px 跳变，边线场景额外确认左右 35 px A，包括对侧出画的情况。
-
-新增 `edge_tracking_test.c`，构建方式：
-
-```powershell
-gcc -std=c99 -Wall -Wextra -Werror -I../code -Itests/native_stub -I../user/inc tests/edge_tracking_test.c ../code/track_elements.c ../user/src/img_process.c -o "$env:TEMP/edge_tracking_test.exe"
+gcc -std=c99 -Wall -Werror -I../code -Itests/native_stub -I../user/inc tests/edge_tracking_test.c ../code/track_elements.c ../user/src/img_process.c -o "$env:TEMP/edge_tracking_test.exe"
 & "$env:TEMP/edge_tracking_test.exe"
 ```
 
-场景包括左右镜像的弯顶单侧大跨越且对侧出画、黑区种子重定位、黑行隔开的远处无关白区、真实 A 保留及缺线默认值不产生 A、全黑/全白，以及 2,000 组行数 1～255、列数 3～255 的随机二值图。新增连续性场景：单行黑区后上方路线仍检出；种子需横移 22 px（超过原 12 px）仍重定位；底部 10 行或整帧全白时保持已有偏转方向；单边缺失按最近宽度估计，经过 `TrackElements_Process()` 也不被重置为画面中心。上一版未通过单行缺线后继续追踪用例，新版通过。
+直接打角验证提取生产 main.c 的 apply_steering 函数，使用模拟 PWM/微秒时钟/串口停车，不复制一份转向实现。覆盖左右幅度、500 ms 基础打角、禁止恢复动作前旧角度、新帧到达后才启动 300 ms 过渡、过渡逐帧使用最新目标、停止/重启取消、计时回绕及端点数值颠倒：
 
-检查测量边线顺序、列范围、输入只读、数组哨兵；双边有效时验证中线均值，单边/双边缺线时验证估计方向。估计中线可以不等于缺线标记 0/187 的均值；对应调整了原元素模糊测试的均值断言。
+```powershell
+python tests/direct_turn_test.py --compiler 'C:\path\to\tcc.exe'
+```
 
-目标工程也已实际构建：本机 `D:\AppDownload\keil\UV4\UV4.exe`，Target `nor_sdram_zf_dtcm`，ARMClang 6.21，0 错误、0 警告；本次生成日志 `Objects/agents_continuous_build.log`。未执行烧录、运行和 IAR 验证。
+原扫线回归继续覆盖连续逐行追踪、单行黑区后恢复、白色底部与整帧方向保留、单边宽度估计、左右 35 px A 保留、缺线默认值不制造 A、种子重定位、无关远处区域及 2,000 组随机图像。native_stub 只为主机测试提供类型，不加入 Keil。
 
-`native_stub/zf_common_headfile.h` 仅为主机测试提供标准整数类型，不加入 Keil 的头文件搜索路径或工程源文件清单。
+Keil Target nor_sdram_zf_dtcm 构建通过，ARMClang 6.21，0 错误、0 警告；本轮日志 Objects/agents_direct_turn_build.log。未烧录、未实车验证、未验证 IAR。50 Hz 舵机的 PWM 为整周期更新，10 ms 软件命令窗口不保证完整物理 PWM 周期或机械动作；主机模拟不能替代硬件验证。
 
-测试覆盖左右环状态切换和再次识别、A/V 相邻事件、过早出现的入环事件、双侧跳变及单帧噪声拒绝、环岛超时及重启、斑马线三行确认与去重、第二次停车、停止后状态保留、微秒计时器回绕，以及 20,000 组尺寸为 24～255 的随机边线输入。输入图像不应被模块修改，边线数组前后及有效高度以外用哨兵检查越界写入。
+2026-11-10 顶部背景屏蔽：`img_process.h` 中 `IMG_TRACK_IGNORE_TOP_PERCENT=20`，120 行原图的第 0～23 行不参与阈值统计、寻线和叠线显示；下方图像坐标、90～119 行巡线前瞻及环岛参数不变。新增顶部左右杂物交替、多帧历史不受影响和仅赛道区域大津阈值回归；主机 TinyCC 通过 2,044 次带边界保护的扫线和 20,275 帧元素回归。合成场景不能代替实车背景和光照验证。
 
-这些测试不替代 Keil 构建、时序测量和实车测试。
+本次 Keil Target `nor_sdram_zf_dtcm` 构建完成（ARMClang 6.21，0 错误、0 警告），日志 `Objects/agents_background_roi_build.log`；直接打角主机回归也通过（当前配置 500 ms，左右端点正序/倒序）。未烧录、未实车验证、未验证 IAR。
+
+2026-11-10 环岛诊断：`Z` 为累计斑马线次数，不是屏蔽标志；新增屏幕顶部 `B` 显示当前候选/已确认斑马线对环岛的实际屏蔽，`J` 保留最近确认的 A=1/V=2，顶部 `D` 保留其左=1/右=2。原 120 行的 S/D 在定时动作前更新一次，避免只在动作结束清零后才刷新。串口 `elements;` 追加 jump/jump_side/zebra_blocked/transitions，原二进制遥测通道不变；启动、冷却、确认阈值、转角和保持时间不变。
+
+补充左右两侧 Z=1 离开斑马线后恢复 V 触发、候选阶段 B=1 但 present/Z 仍为 0，以及 A/V 事件与方向保留回归。TinyCC 通过 20,295 帧元素、2,044 次扫线及直接打角测试；Keil Target `nor_sdram_zf_dtcm` 构建完成（ARMClang 6.21，0 错误、0 警告），日志 `Objects/agents_ring_diagnostics_build.log`。未烧录、未实车验证、未验证 IAR。当前 500 ms 主循环等待期间不处理新图像，恢复巡线会先使用动作前计算的角度；这是尚未修改的控制限制。
+
+2026-11-10 临时阶段标记：图像左上方第二行（x=0、y=16）显示 `MODE:TURN` / `MODE:FOLLOW`。TURN 在大转角 PWM 下发和计时开始之前刷新，FOLLOW 在恢复巡线 PWM 后立即刷新，并在每帧图像重绘后补画；两段文字等宽，覆盖旧状态。仅增加显示，不改转角、保持时间或识别规则。直接打角主机回归模拟每次 TFT 写入 2 ms，验证整个等待期间显示 TURN、结束/取消后显示 FOLLOW，500 ms PWM 命令窗口不被刷屏延长，左右标定端点正序/倒序均通过。Keil Target `nor_sdram_zf_dtcm` 构建完成（ARMClang 6.21，0 错误、0 警告），日志 `Objects/agents_phase_indicator_build.log`。未烧录、未实车验证、未验证 IAR。
+
+2026-11-10 修复恢复巡线突然收角：`apply_steering()` 在基础打角结束后不再下发入环前图像算出的角度，清掉等待期间的图像完成标志，保持大转角等新帧。首个新帧到达后，从实际打角值向每帧最新巡线目标按时间混合，`TRACK_RING_BLEND_MS=300`，输出继续受原标定端点约束。屏幕阶段为 TURN → BLEND → FOLLOW；A 及舵机角度遥测改为实际下发/保持的角度。500 ms 为基础等待时间，大转角还会延续到新帧接管；无新帧时继续保持最近命令。原 1 s 冷却只屏蔽新的 V 打角请求，不停止巡线或过渡。转角、前瞻、PID、基础保持和冷却原值未改。
+
+主机直接打角回归验证不发送旧角度、延迟新帧不消耗过渡时间、实时变化目标、TURN/BLEND/FOLLOW、TFT 耗时、停止/重启取消、基础及过渡计时回绕和标定端点正序/倒序；20,295 帧元素和 2,044 次扫线回归通过。Keil Target `nor_sdram_zf_dtcm` 构建完成（ARMClang 6.21，0 错误、0 警告），日志 `Objects/agents_steering_handoff_build.log`。未烧录、未实车验证、未验证 IAR；300 ms 是本次初始过渡参数，仍需实车确认。基础打角等待期间仍不处理图像，也未恢复独立的环内/出环控制状态，不能据此保证完整过环。
+
+2026-11-10 持续环岛试验：按用户要求设置最短环内打角 1200 ms、出口确认后继续打角 300 ms；主循环逐帧处理图像，无打角等待循环。出口需入口特征先消失、对侧有效拐点与相连白段开口连续 3 帧满足；选路默认左环选左支、右环选右支，宽白区使用入环前逐行赛道宽度引导，避免对两条岔路求中点。GUIDE 阶段在独立目标与原始扫线一致、边线连续恢复 4 帧且过渡完成后才结束；缺线保留锁定目标。6 秒总超时通过无图像也执行的主循环 Tick 请求停车；实际停车仍由现有 10 ms 电机中断落实，不是主动制动。
+
+新回归：`ring_exit_test.c` 联合真实扫线与元素模块验证 130 帧左右镜像、1200 ms 最短门控、破损拐点排除、出口确认、300 ms 额外保持、原始扫线取错分支时锁定正确出口、恢复、计时回绕及无新帧超时停车。原 20,295 帧元素与 2,044 次扫线回归通过；`direct_turn_test.py` 验证生产控制函数每帧仅一次 PWM 下发、无等待，CIRCLE/EXIT 持续保持、GUIDE 实时过渡、FOLLOW/STOP、停止/重启、回绕及左右端点倒序。Keil `nor_sdram_zf_dtcm` 构建完成，ARMClang 6.21，0 错误、0 警告；日志 `Objects/agents_continuous_ring_build.log`。未烧录、未实车验证、未验证 IAR。回退快照与预览/恢复脚本见 `../backups/README.md`。以下左/右支路规则和出口几何阈值是合成场景验证的试验假设，不能代替实车出口画面验证。
+
+```powershell
+gcc -std=c99 -Wall -Werror -I../code -Itests/native_stub -I../user/inc tests/ring_exit_test.c ../code/track_elements.c ../user/src/img_process.c -o "$env:TEMP/ring_exit_test.exe"
+& "$env:TEMP/ring_exit_test.exe"
+```
+
+2026-11-10 提前入环试验：用户确认舵机左 105/右 81 已为最大可用转角，继续保留 `TRACK_RING_TURN_PERCENT=100`。将 V 阈值 20→16（判定仍为严格大于阈值），新增 `TRACK_JUMP_SCAN_TOP_PERCENT=25`，120 行图像可接受第 30 行及以下的真实跳变，原逻辑为第 41 行及以下。顶部 20% 背景屏蔽、两帧确认、双侧跳变排除和有效边线检查不变；保留用户当前 `TRACK_RING_TURN_MS=800`、出口保持 300 ms、过渡 300 ms 和总超时 6000 ms。此次更早允许空间上较远、幅度较小的 V 触发，提前的毫秒数未做实车测量；不改变最大机械转角。若误触发增多，可先将 V 阈值恢复为 20。
+
+新增左右镜像的第 35 行 V、18 像素 V 两帧触发，以及第 29 行附近的过高特征、丢线和双侧跳变不触发回归；20,337 帧元素、2,044 次扫线、130 帧完整出环和生产舵机控制函数回归通过。`ring_exit_test.c` 的时长断言使用当前配置宏（本次为 800 ms），其历史 PASS 文本仍标为 1200 ms。Keil `nor_sdram_zf_dtcm` 构建完成（ARMClang 6.21，0 错误、0 警告），日志 `Objects/agents_early_ring_entry_build.log`；未烧录、未实车验证、未验证 IAR。此次修改前快照 `../backups/ring_before_early_entry_20261110.zip` 保存两个生产文件、本测试和本说明的原始字节及 SHA-256；原持续环岛试验前的 8 文件备份及回退工具保持原样，不能混作本次两文件回退。
+
+2026-11-11：按用户赛道图（R50=50 cm，通常左侧环入环）修复 CIRCLE/E=0 卡死条件。入口按侧别/坐标判断身份，路径允许连续 2 行/总计 3 行缺失、有效覆盖至少 85%；明确分叉可替代完美拐点作为出口几何证据，普通变宽仍需拐点。修复选定一支后另一支不再被统计为可见分叉的问题。默认按近处道路方向选支，避免左环固定选左支再次绕入圆环。新增 A/C/P/O/F 屏幕诊断，串口 opening/path/blocked/travel/measured。速度门控由最新两轮编码器快照积分估算，PIT 算法和周期不改，两个共享计数增加 volatile，主循环短临界区获取一致快照。V 阈值保留用户当前 19，机械端点、速度目标和 PID 不变。
+
+回归：286 帧真实扫线+环岛流程（含 20/40/60 速度门控、短缺口/长缺口、无拐点分叉、入口身份与前向选路），20,337 帧元素、2,044 次扫线及生产转向函数回归通过。完整参数含义、F 指标及回退快照见 `../backups/README_exit_gate_fix_20261111.md`。Keil Target `nor_sdram_zf_dtcm` 构建通过（ARMClang 6.21，0 错误、0 警告），日志 `Objects/agents_motion_exit_fix_build.log`；未烧录、未硬件验证、未验证 IAR。缺少 cm/s 换算，参考时间仅为试验起点，不能据此保证实际过环。
+
+2026-11-11 入环误判收紧：默认 A→同侧 V 确认（CHECK 不大打角、不清巡线 PID），候选 1500 ms 超时；V 阈值回到 20，检测上沿 34%。斑马线从整行改为估计赛道内部 75% 窗口，减少路外杂物影响；B 取消待确认候选及初始 300 ms 内误入环，取消后直接回本帧巡线角度。J/K 为历史记录，需结合 MODE、底部角度 A、F 判定实际阶段。本轮没有进一步放宽真实环内的出口条件。20,431 帧元素、2,044 次扫线、326 帧出环和生产转向函数回归通过；Keil 构建 0 错误、0 警告，日志 `Objects/agents_entry_stabilize_build.log`。未烧录、未实车验证、未验证 IAR；完整说明与回退快照见 `../backups/README_entry_stabilize_20261111.md`。
+
+2026-11-11 入环位置关联：对比最早提交发现 A=30 后曾降到 18，本轮恢复 A=30/V=20，保持 A→同侧 V。连续帧不再只匹配类型/侧别，而需坐标相近（188×120 基准 x≤12、y≤8）；后续 A/V 不得远离已锁定 A（x/y≤32），其他侧或远处新 A 不覆盖候选，同一 A 缓慢移动可跟踪但不延长 1500 ms 超时。本轮只改两个生产文件，没有更改出口逻辑、PID、硬件标定、图像提线或环内时间。新增 25 px 弱 A 接 V、帧间不同位置 A/V 假连续、相距很远 A/V、远处 A 偷换候选的拒绝回归，以及真实局部 V 小幅移动的通过回归；旧代码已复现第一种误触发，修改后全部通过。20,525 帧元素、2,044 次扫线和 326 帧完整模拟环岛回归通过；Keil 构建 0 错误、0 警告，日志 `Objects/agents_spatial_entry_guard_build.log`。未烧录、未实车验证、未验证 IAR。说明及回退快照见 `../backups/README_spatial_entry_guard_20261111.md`。
+
+
+2026-11-11 缺边开口入口：用户照片中内侧黑区尖端的上方已丢边，下面轮廓连续，不能要求它一定产生两个有效坐标间的 A/V 跳变。保留 A=30/V=20、同侧与空间关联、普通弯道排除，另加独立的强几何路径：尖端距画面侧边至少 12 px、上方 6 行至少 80% 缺边且开口区域至少 85% 白色、下方 10 行连续平滑向外展开且累计变化至少 4 px、尖端处真实三黑两白边界、对侧 ±20 行窗口至少 90% 可见且相对直线误差不超过 4 px（均按 188×120 缩放）。同侧且位置相近连续 3 帧才开始大打角，断帧或位置跳远清计数；部分几何证据不能充当经典 A 再拼一个 V。几何入口确认后，同类入口消失才允许后续出口门控。原出口行程、时间、方向策略及舵机标定未改。
+
+新增 `ring_geometry_test.c` 使用按 TFT 照片外形构造的示意二值图，联合生产提线器验证无传统 A/V 时的左右入口、连续 3 帧、位置移动、入口残留/消失、普通曲线贴边、无尖端丢边、对侧曲线、黑色遮挡、白屏、空间跳跃、重启及输入只读；不是照片原始摄像头数据回放。入环前第二行 `G` 是几何连续帧数，1/2 尚未大打角，第三帧切为 CIRCLE 和原有出口 `E`。入环前 `F`：N 无合格内部尖端，S 下方轮廓/尖端像素不符，C 对侧边界不够直或不可见，W 非白色开口，X 双侧歧义，- 通过；入环后 F 恢复原出口含义。第三行 A/C/P/O 仍为出口门控，A 不代表入口 A 跳变。传统跳变仍看顶部 J/D，几何路径不会伪造 J=1/2。串口 `elements;` 追加 entry_source（1 经典、2 几何）、geo_frames/side/x/y/reason。
+
+```powershell
+gcc -std=c99 -Wall -Werror -I../code -Itests/native_stub -I../user/inc tests/ring_geometry_test.c ../code/track_elements.c ../user/src/img_process.c -o "$env:TEMP/ring_geometry_test.exe"
+& "$env:TEMP/ring_geometry_test.exe"
+```
+
+本轮最终验证：TinyCC 通过 308 帧新入口回归、20,525 帧元素回归、2,044 次边界提取、326 帧出环生命周期及生产转向函数左右端点正序/倒序回归。Keil Target `nor_sdram_zf_dtcm` 构建完成（本机 ARMClang 6.21，0 错误、0 警告），日志 `Objects/agents_geometry_entry_build.log`；未烧录、未实车验证、未验证 IAR。说明和修改前快照见 `../backups/README_geometry_entry_20261111.md`。
+
+
+2026-11-11 后续调整：用户反馈在入口 A 附近过早大打角，要求等 V 到画面更下方。本轮新增 `TRACK_JUMP_V_MIN_ROW_PERCENT=65`，仅入环前接受 y≥floor(rows×65/100) 的 V，过高 V 直接跳过并继续寻找 A；经典 A 的扫描上沿仍为 34%。120 行图像下 A 的特征坐标为 y=40..118，V 为 y=78..117，都是从 0 起始。原 125×100 图像显示区域中 V 位于约 y=65 及以下，坐标不指整个 TFT 高度。A/V 均要求相邻行两端存在真实边线，方向归一化后严格 >30/>20 像素；两帧确认和空间关联保留。
+
+同时修正此前几何路径的直接打角行为：G 达到 3 仅锁定入口候选、进入 CHECK/S=1；候选消失后继续等待同侧且位置关联的低位 V（最多 1500 ms），不直接进 CIRCLE。低位 V 连续 2 帧后才进 CIRCLE/S=2、K 增加；此时跟踪真正触发的 V 是否离开。此前“G 第 3 帧直接 CIRCLE”的记录是历史行为，本轮已替换。G 无命中可以为 0，但已确认候选仍在 CHECK 等 V；J 继续只代表经典跳变历史。
+
+回归示意图更新：保留原 A 特征位置，将合法入环 V 移至下方；新增左右镜像 A 和过高 V 同帧出现时只确认 A、V 在门限前一行不触发而恰好到达门限连续两帧触发、V 幅值等于 20 不触发而 21 触发、几何候选独立存在不打角、候选超时和实际 V 残留等检查。参数调节及回退快照见 `../backups/README_lower_v_gate_20261111.md`。
+
+最终验证：386 帧入口位置/候选回归、20,525 帧元素回归、2,044 次提线、326 帧出环和生产转向端点正/倒序回归通过。Keil Target nor_sdram_zf_dtcm 构建完成（ARMClang 6.21，0 错误、0 警告），日志 Objects/agents_lower_v_gate_build.log；未烧录、未实车验证、未验证 IAR。
+
+
+2026-11-11 直接 V 恢复版：TRACK_RING_REQUIRE_AV=0、TRACK_RING_GEOM_ENABLE=0；A 不再生成跳变结果，较近的 A 也不会覆盖同侧已找到的 V。屏幕恢复 E 出口确认计数，F 为出口原因，撤下 G。V 自身仍需同侧、位置连续两帧，保留双侧 V 排除、缺线排除、起跑/冷却、斑马屏蔽。移除刚加入的 65% 限制，V 入环前的上沿跟随 TRACK_JUMP_SCAN_TOP_PERCENT=34。V=20 和当前 1200/300 行程量及端点继续保留。
+
+track_elements_test.c 新增直接 V 分支，实际提线器联合检查：无 A 即触发、A 单独不识别、几何尖端单独不触发、较近 A 不覆盖 V、阈值 20/21 边界、扫描上沿前一行/恰好到达、两帧与位置连续、双侧排除、冷却与重启、斑马屏蔽、输入只读及随机边界。ring_exit_test.c 在直接 V 配置下不先喂 A，验证完整出环。edge_tracking_test.c 仍验证真实 A 形状的提线保留，同时要求本模式不确认 A。ring_geometry_test.c 为 A/V+几何模式的历史专项，在当前模式明确输出 SKIP，不计入本版通过项。
+
+本版用户说明见 ../README_直接V入环版本说明_20261111.md；修改前 9 文件快照为 ../backups/ring_before_direct_v_restore_20261111.zip（含用户现场 A=10 的配置原文）。此前 A/V 与几何入口记录均为历史记录，以本页顶部和本版说明为准。
+
+本轮最终验证：本机 TinyCC 回归：20,356 帧元素/直接 V 检查、2,044 次带边界保护的实际提线、286 帧出口生命周期通过；生产转向函数正常/倒序端点回归通过。Keil Target nor_sdram_zf_dtcm 构建完成（ARMClang 6.21），0 错误、0 警告；日志 Objects/agents_direct_v_restore_build.log，固件 Objects/rt1064.axf。 未烧录、未实车验证、未验证 IAR。

@@ -1,86 +1,130 @@
 /*
  * 改编自 SmartCar.zip/demo/code/imageProcess.c 和 zebra.c。
  * Copyright (c) 2025 huihui. MIT license: see track_elements.LICENSE.
- * 移植保留 A/V 跳变、对侧边线极值拐点和插值补线；
- * 修正坐标越界、事件去抖、左右出环对称处理及状态恢复。
- *
- * 环岛调参入口：track_elements_config.h；这里负责识别、状态切换和补线。
- * 屏幕 S：0 普通巡线 -> 1 遇环 -> 2 入环 -> 3 环内 -> 4 出环 -> 0；
- * 屏幕 D：0 无方向、1 左环、2 右环。串口 elements; 可查询状态及超时次数。
- * 调试时先看卡在哪个阶段，再看原始边线和补线，每次只改一个参数。
- * 阈值单位为原始图像像素（当前 188×120），不是屏幕缩放后的像素；
- * 帧数按实际处理的图像计数，时间单位为微秒（1000000 us = 1 s）。
- *
- * 常见现象与排查位置：
- * 1. 始终 S=0：检查启动屏蔽、冷却、斑马线抑制和单侧 A 跳变；
- *    对应 TRACK_STARTUP_US、TRACK_RING_COOLDOWN_US、TRACK_JUMP_A_PX。
- * 2. 直道/弯道误入 S=1：先核对二值图与扫线，再适当增大 A 阈值或
- *    TRACK_EVENT_FRAMES；双侧同时跳变会被屏蔽，不作为入环依据。
- * 3. 卡在 S=1：检查同侧 V 跳变，调 TRACK_JUMP_V_PX。
- * 4. 卡在 S=2：检查后续独立事件，调 TRACK_JUMP_V_ENTER_PX、
- *    TRACK_EVENT_FRAMES；阶段等待过长再检查 TRACK_MIN_STAGE_US。
- * 5. S=3 不出环：检查对侧拐点 find_extremum()，以及环内跳变阈值
- *    TRACK_JUMP_V_INSIDE_PX；残留跳变会阻止出环确认。
- * 6. S=4 不恢复：检查 lane_recovered() 的边线有效性/平滑性条件，
- *    再看 TRACK_EXIT_CLEAR_FRAMES；不要用缩短超时掩盖边线丢失。
- * 7. 补线时有时无/旧线拖尾：检查锚点与 TRACK_PATCH_HOLD_US。
- * 8. 状态突然回 0 且 ring_timeouts 增加：查阶段/总时长超时参数。
- * 9. 状态、补线均正常但转向不足或振荡：再核对 main.h 的前瞻范围、
- *    舵机 PID 和车速；环岛识别阈值不直接控制舵机转角。
- * 以上为按当前逻辑推导的排查方向，具体阈值需结合实车图像逐项验证。
+ * 本版单侧 V 连续确认后直接入环（关闭 A 与几何入口）；主循环不等待，逐帧确认出口并锁定支路引导。
+ * 图像与原始左右边线/中线全部只读，舵机 PWM 仅在 main.c 下发。
  */
 #include "track_elements.h"
 #include <string.h>
 
 typedef struct
 {
-    uint8_t type; /* 0：无跳变；1：A 跳变；2：V 跳变，方向按左右边线统一 */
+    uint8_t type; /* 0 无；1 A；2 V，左右方向已统一 */
     uint8_t side;
-    uint16_t x;
     uint16_t y;
+    uint8_t x;
 } jump_t;
 
-/* 运行状态由主循环更新；候选事件、补线锚点均跨帧保存。 */
 static track_elements_status_t status;
-static uint8_t was_running;
-static uint32_t start_us, ring_start_us, stage_start_us, cooldown_start_us;
-static uint8_t cooldown_active;
+static uint8_t was_running, cooldown_active, ring_armed, ring_clear_frames;
+static uint32_t start_us, cooldown_start_us, ring_started_us, stage_started_us;
+static uint8_t entry_clear_frames, exit_frames, recover_frames;
+static uint8_t reference_width[255];
+static jump_t entry_jump, approach_jump, candidate_jump, geometry_candidate;
+static uint32_t approach_started_us;
+static float motion_speed = TRACK_RING_REFERENCE_SPEED;
+static uint32_t motion_half_speed = TRACK_RING_REFERENCE_SPEED * 2u;
+/* 半计数速度 × 微秒；用整数累积，避免长时间浮点累加和门限舍入。 */
+static uint64_t ring_motion_units, stage_motion_units;
+static uint32_t motion_last_us;
+static uint8_t motion_tick_ready;
 static uint8_t candidate_key, candidate_frames, stable_key;
-static uint8_t exit_frames, exit_clear_frames, enter_events, enter_ready;
 static uint8_t zebra_seen_frames, zebra_clear_frames;
 static uint32_t zebra_last_us;
-static uint16_t patch_x, patch_y;
-static uint32_t patch_us;
-static uint8_t patch_valid;
 
 static uint8_t increment(uint8_t value)
 {
     return value < 255u ? (uint8_t)(value + 1u) : value;
 }
 
-/* 只清环岛状态，不清斑马线计数、停车锁存和累计超时次数。 */
+/* 保留本轮斑马线和打角计数；不在这里重新武装 V。 */
 static void reset_ring(void)
 {
     status.ring_state = TRACK_RING_NORMAL;
     status.ring_side = TRACK_SIDE_NONE;
-    candidate_key = candidate_frames = stable_key = 0;
-    exit_frames = exit_clear_frames = enter_events = enter_ready = patch_valid = 0;
+    candidate_key = candidate_frames = stable_key = ring_clear_frames = 0;
+    entry_clear_frames = exit_frames = recover_frames = 0;
+    status.exit_votes = status.exit_armed = status.exit_corner_row = status.exit_guide_valid = 0;
+    status.entry_source = status.entry_geometry_frames = status.entry_geometry_side = 0;
+    status.entry_geometry_x = status.entry_geometry_y = 0;
+    status.entry_geometry_reason = 'N';
+    memset(&geometry_candidate, 0, sizeof(geometry_candidate));
+    status.exit_opening = status.exit_path_valid = 0;
+    status.exit_block_reason = '-';
+    status.ring_travel_counts = 0;
+    ring_motion_units = stage_motion_units = 0;
+    memset(&entry_jump, 0, sizeof(entry_jump));
+    memset(&approach_jump, 0, sizeof(approach_jump));
+    memset(&candidate_jump, 0, sizeof(candidate_jump));
 }
 
 void TrackElements_Init(void)
 {
     memset(&status, 0, sizeof(status));
+    memset(reference_width, 0, sizeof(reference_width));
+    motion_speed = TRACK_RING_REFERENCE_SPEED;
+    motion_half_speed = TRACK_RING_REFERENCE_SPEED * 2u;
+    status.speed_counts_10ms = motion_speed;
+    motion_tick_ready = 0;
     reset_ring();
     was_running = cooldown_active = 0;
+    ring_armed = 1;
     zebra_seen_frames = zebra_clear_frames = 0;
-    start_us = ring_start_us = stage_start_us = cooldown_start_us = 0;
-    zebra_last_us = patch_us = 0;
-    patch_x = patch_y = 0;
+    start_us = cooldown_start_us = zebra_last_us = ring_started_us = stage_started_us = 0;
 }
 
 const track_elements_status_t *TrackElements_Status(void)
 {
     return &status;
+}
+
+/* 只有出口引导完成后才正常结束；冷却从这一时刻起算。 */
+void TrackElements_FinishTurn(uint32_t now_us)
+{
+    if (status.ring_state == TRACK_RING_NORMAL) return;
+    reset_ring();
+    ring_armed = 0;
+    cooldown_active = 1;
+    cooldown_start_us = now_us;
+}
+
+void TrackElements_SetSpeed(float counts_per_10ms)
+{
+    motion_speed = counts_per_10ms >= 0.0f && counts_per_10ms <= 32767.0f ? counts_per_10ms : 0.0f;
+    motion_half_speed = (uint32_t)(motion_speed * 2.0f + 0.5f);
+    status.speed_counts_10ms = motion_speed;
+}
+
+/* 无图像时也从主循环调用，不在控制中断里等待或格式化输出。 */
+void TrackElements_Tick(uint32_t now_us, uint8_t running)
+{
+    uint32_t dt_us = motion_tick_ready ? (uint32_t)(now_us - motion_last_us) : 0;
+    motion_last_us = now_us;
+    motion_tick_ready = 1;
+    if (!running)
+    {
+        was_running = 0;
+        status.zebra_blocked = 0;
+        reset_ring();
+    }
+    else if (status.ring_state == TRACK_RING_APPROACH &&
+             (uint32_t)(now_us - approach_started_us) >= TRACK_RING_APPROACH_TIMEOUT_MS * 1000u)
+    {
+        reset_ring();
+        ring_armed = 0; // 持续 A 不重复候选，先恢复无特征才能再次确认。
+    }
+    else if (status.ring_state >= TRACK_RING_ENTER &&
+             (uint32_t)(now_us - ring_started_us) >= TRACK_RING_TIMEOUT_MS * 1000u)
+    {
+        status.ring_timeouts = increment(status.ring_timeouts);
+        status.stop_requested = 1;
+        reset_ring();
+    }
+    else if (status.ring_state >= TRACK_RING_ENTER)
+    {
+        ring_motion_units += (uint64_t)motion_half_speed * dt_us;
+        status.ring_travel_counts = (uint32_t)(ring_motion_units / 20000u);
+    }
 }
 
 /* 斑马线跳变：交界两侧各需连续两个同色像素，减少孤立噪点。 */
@@ -101,14 +145,21 @@ static uint8_t row_transitions(const uint8_t *row, uint16_t cols)
 
 /* 在图像 5/6 高度及上下各 3 行投票，三行中至少两行达标。
  * 环岛附近误检斑马线时，先检查这些行的二值图，再调斑马线阈值/确认帧数。 */
-static uint8_t update_zebra(const uint8_t *image, uint16_t rows, uint16_t cols, uint32_t now_us)
+static uint8_t update_zebra(const uint8_t *image, const uint8_t *mid, uint16_t rows, uint16_t cols, uint32_t now_us)
 {
     uint16_t center = rows * 5u / 6u;
     uint8_t votes = 0, maximum = 0, count;
     int offset;
     for (offset = -3; offset <= 3; offset += 3)
     {
-        count = row_transitions(image + (center + offset) * cols, cols);
+        uint16_t y = (uint16_t)(center + offset);
+        int lane_width = reference_width[y] ? reference_width[y] : cols / 2;
+        int half = lane_width * TRACK_ZEBRA_ROI_PERCENT / 200;
+        int middle = mid[y] < cols ? mid[y] : cols / 2;
+        int begin = middle - half, end = middle + half;
+        if (begin < 0) begin = 0;
+        if (end >= cols) end = cols - 1;
+        count = row_transitions(image + y * cols + begin, (uint16_t)(end - begin + 1));
         if (count > maximum) maximum = count;
         if (count >= TRACK_ZEBRA_TRANSITIONS) ++votes;
     }
@@ -141,14 +192,15 @@ static uint8_t update_zebra(const uint8_t *image, uint16_t rows, uint16_t cols, 
 
 /* 左右分别保存跳变类型和坐标，避免原实现 pointSide 被另一侧覆盖。
  * 从上往下扫描，返回最后一个有效跳变（即位置更靠下、离车更近的点）。
- * A：归一化后 delta > TRACK_JUMP_A_PX；V：-delta > 当前阶段 V 阈值。
+ * A：归一化后 delta > TRACK_JUMP_A_PX；V：-delta > TRACK_JUMP_V_PX。
  * 漏检可小幅减小对应阈值，误检可增大；先确认原始边线确实有跳变。 */
 static jump_t find_jump(const uint8_t *line, uint16_t rows, uint16_t cols,
-                        uint8_t side, int v_threshold)
+                        uint8_t side, int v_threshold, uint16_t v_min_row)
 {
-    jump_t jump = {0, 0, 0, 0};
+    jump_t jump = {0};
     uint16_t y;
-    for (y = rows / 4; y + 1 < rows; ++y)
+    uint16_t top_row = rows * TRACK_JUMP_SCAN_TOP_PERCENT / 100u;
+    for (y = top_row ? top_row : 1u; y + 1 < rows; ++y)
     {
         // 差值两端都必须有真实边线，缺线默认坐标不能参与 A/V 判定。
         if (line[y] <= 1 || line[y] >= cols - 2 ||
@@ -158,65 +210,46 @@ static jump_t find_jump(const uint8_t *line, uint16_t rows, uint16_t cols,
         uint8_t type = 0;
         uint16_t point_y;
         if (side == TRACK_SIDE_RIGHT) delta = -delta;
-        if (delta > TRACK_JUMP_A_PX) type = 1;
+        if (TRACK_RING_REQUIRE_AV && delta > TRACK_JUMP_A_PX) type = 1;
         else if (-delta > v_threshold) type = 2;
         if (!type) continue;
         point_y = type == 1 ? y : y - 1;
-        /* 排除上方远处区域和贴边的丢线回退坐标，避免用假锚点补线。
-         * 若跳变只出现在上方 1/3 内，会被这里过滤；先核对摄像头视角，
-         * 确需改变有效区域时再调 rows / 3，并同时检查扫描起点 rows / 4。 */
-        if (point_y <= rows / 3 || line[point_y] <= 1 || line[point_y] >= cols - 2)
+        // V 纵向门限来自配置；直接 V 模式下 A 不生成结果，也不会覆盖先找到的 V。
+        if (type == 2 && point_y < v_min_row) continue;
+        if (point_y < top_row || line[point_y] <= 1 || line[point_y] >= cols - 2)
             continue;
         jump.type = type;
         jump.side = side;
-        jump.x = line[point_y];
         jump.y = point_y;
+        jump.x = line[point_y];
     }
     return jump;
 }
 
-/* 检测对侧边线极值拐点：左侧取局部最大、右侧取局部最小列坐标。
- * 上下各比较 1~5 行，其中第 4、5 行必须严格高于/低于候选点。
- * S=3 找不到出口：看真实拐点是否落在约 rows/8 至 3*rows/4 内，
- * 再检查平台形拐点是否被严格比较排除。误出环则检查噪声极值。
- * 这里的 5、4 和行范围是源码内的几何条件，不在配置头文件中；
- * 调整窗口时须同时核对 y 的起止位置，保证 line[y±d] 不越界。 */
-static uint16_t find_extremum(const uint8_t *line, uint16_t rows, uint16_t cols, uint8_t side)
-{
-    int y, d;
-    for (y = (int)rows - 6; y >= 5 && y > (int)rows / 8; --y)
-    {
-        int good = 1;
-        if (y >= (int)rows * 3 / 4 || line[y] <= 1 || line[y] >= cols - 2) continue;
-        for (d = 1; d <= 5; ++d)
-        {
-            int a = (int)line[y] - line[y - d];
-            int b = (int)line[y] - line[y + d];
-            if (side == TRACK_SIDE_RIGHT) { a = -a; b = -b; }
-            if (a < 0 || b < 0 || (d >= 4 && (a == 0 || b == 0)))
-            {
-                good = 0;
-                break;
-            }
-        }
-        if (good) return (uint16_t)y;
-    }
-    return 0;
-}
-
-/* 同一侧、同一类型连续 TRACK_EVENT_FRAMES 帧后只生成一次事件。
+/* 同一侧、同一类型且位置连续的跳变持续 TRACK_EVENT_FRAMES 帧后才生成事件。
  * A -> V 即使中间没有空白帧，也算新事件；同一 V 一直存在不会反复计数。
  * 同类型再次触发前，需先稳定切换到无特征或其他特征。
  * 状态跳得太快/误触发可增加确认帧；短暂真特征被漏掉可适当减小。 */
-static uint8_t new_event(jump_t jump)
+static uint16_t scaled_tolerance(uint16_t pixels, uint16_t size, uint16_t reference)
+{
+    uint16_t tolerance = pixels * size / reference;
+    return tolerance ? tolerance : 1u;
+}
+
+static uint8_t new_event(jump_t jump, uint16_t rows, uint16_t cols)
 {
     uint8_t key = jump.type ? (uint8_t)(jump.side * 3u + jump.type) : 0;
-    if (key != candidate_key)
+    int dx = (int)jump.x - candidate_jump.x, dy = (int)jump.y - candidate_jump.y;
+    int tx = scaled_tolerance(TRACK_JUMP_TRACK_X_PX, cols, 188u);
+    int ty = scaled_tolerance(TRACK_JUMP_TRACK_Y_PX, rows, 120u);
+    // 不能把连续两帧中位置完全不同、仅类型/侧别相同的折点累计为同一事件。
+    if (key != candidate_key || (key && (dx > tx || dx < -tx || dy > ty || dy < -ty)))
     {
         candidate_key = key;
         candidate_frames = 1;
     }
     else candidate_frames = increment(candidate_frames);
+    candidate_jump = jump;
     if (candidate_frames >= TRACK_EVENT_FRAMES && key != stable_key)
     {
         stable_key = key;
@@ -229,218 +262,432 @@ static uint8_t new_event(jump_t jump)
     return 0;
 }
 
-static void set_state(track_ring_state_t state, uint32_t now_us)
+/* 环岛入口A识别：左侧内收尖端上方缺边，但图像确为向左的白色开口。
+ * 与普通弯道贴边消失区分：尖端须在画面内部，下方有平滑内收轮廓，
+ * 对侧长窗口须接近直线。缺失坐标仍不作为普通 A/V 跳变参与判定。 */
+static uint8_t edge_visible(uint8_t x, uint16_t cols)
 {
-    status.ring_state = state;
-    stage_start_us = now_us;
-    patch_valid = exit_frames = exit_clear_frames = enter_ready = 0;
+    return x > 1 && x < cols - 2;
 }
 
-/* 两锚点间做整数直线插值；有符号运算、行列限幅并防止除零。
- * 若补线会穿过对侧边线，该行保留原边线，不生成左右颠倒的赛道。
- * 补线局部断开时先检查两锚点及对侧边线，不能只增大保持时间。 */
-static void repair(uint8_t *line, const uint8_t *other, uint16_t rows, uint16_t cols,
-                   uint8_t side, uint16_t y0, int x0, uint16_t y1, int x1)
+static jump_t geometry_tip_side(const uint8_t *image, const uint8_t *inner, const uint8_t *outer,
+                               uint16_t rows, uint16_t cols, uint8_t side, uint8_t *reason)
 {
-    uint16_t y;
-    if (y0 >= rows || y1 >= rows || y0 == y1) return;
-    if (y0 > y1)
+    jump_t tip = {0};
+    int y, d;
+    int top = rows * TRACK_JUMP_SCAN_TOP_PERCENT / 100u;
+    int shoulder = scaled_tolerance(TRACK_RING_GEOM_SHOULDER_ROWS, rows, 120u);
+    int open_rows = scaled_tolerance(TRACK_RING_GEOM_OPEN_ROWS, rows, 120u);
+    int span = scaled_tolerance(TRACK_RING_GEOM_OUTER_SPAN, rows, 120u);
+    int margin = scaled_tolerance(TRACK_RING_GEOM_MIN_TIP_PX, cols, 188u);
+    int rise = scaled_tolerance(TRACK_RING_GEOM_MIN_RISE_PX, cols, 188u);
+    int step = scaled_tolerance(4u, cols, 188u);
+    int error = scaled_tolerance(TRACK_RING_GEOM_OUTER_ERROR_PX, cols, 188u);
+    *reason = 'N';
+    for (y = rows - 2 - shoulder; y >= top + open_rows; --y)
     {
-        uint16_t temp_y = y0;
-        int temp_x = x0;
-        y0 = y1; x0 = x1; y1 = temp_y; x1 = temp_x;
+        int x = inner[y], inward = side == TRACK_SIDE_LEFT ? x : cols - 1 - x;
+        int missing = 0, valid = 1, previous = inward, lowest = inward;
+        int lo, hi, extent, count = 0, whites = 0, pixels = 0;
+        if (!edge_visible((uint8_t)x, cols) || inward < margin) continue;
+        for (d = 1; d <= open_rows; ++d)
+            if (side == TRACK_SIDE_LEFT ? inner[y - d] <= 1 : inner[y - d] >= cols - 2) ++missing;
+        if (missing * 100 < open_rows * 80) continue;
+        *reason = 'S';
+        for (d = 1; d <= shoulder; ++d)
+        {
+            int v = side == TRACK_SIDE_LEFT ? inner[y + d] : cols - 1 - inner[y + d];
+            if (!edge_visible(inner[y + d], cols) || v > previous + 1 || previous - v > step) valid = 0;
+            previous = lowest = v;
+        }
+        if (!valid || inward - lowest < rise) continue;
+        // 边界必须确实落在二值图中的三黑边缘，不采用人工补出的坐标。
+        for (d = 0; d < 3; ++d)
+            if (image[y * cols + (side == TRACK_SIDE_LEFT ? x - d : x + d)] != 0) valid = 0;
+        for (d = 1; d <= 2; ++d)
+            if (image[y * cols + (side == TRACK_SIDE_LEFT ? x + d : x - d)] != 255) valid = 0;
+        if (!valid) continue;
+        *reason = 'C';
+        lo = y - span; if (lo < top) lo = top;
+        hi = y + span; if (hi > rows - 2) hi = rows - 2;
+        extent = hi - lo;
+        if (extent < span || !edge_visible(outer[lo], cols) || !edge_visible(outer[hi], cols)) continue;
+        for (d = lo; d <= hi; ++d)
+        {
+            int residual;
+            if (!edge_visible(outer[d], cols)) continue;
+            ++count;
+            residual = ((int)outer[d] - outer[lo]) * extent -
+                       ((int)outer[hi] - outer[lo]) * (d - lo);
+            if (residual > error * extent || residual < -error * extent) valid = 0;
+        }
+        if (!valid || count * 100 < (extent + 1) * 90) continue;
+        *reason = 'W';
+        for (d = 1; d <= open_rows; ++d)
+        {
+            int q, begin = side == TRACK_SIDE_LEFT ? 1 : x + 3;
+            int end = side == TRACK_SIDE_LEFT ? x - 3 : cols - 2;
+            for (q = begin; q <= end; ++q)
+            {
+                ++pixels;
+                if (image[(y - d) * cols + q] == 255) ++whites;
+            }
+        }
+        if (!pixels || whites * 100 < pixels * TRACK_RING_GEOM_WHITE_PERCENT) continue;
+        tip.type = 1; tip.side = side; tip.x = (uint8_t)x; tip.y = (uint16_t)y;
+        *reason = '-';
+        return tip;
     }
-    for (y = y0; y <= y1; ++y)
+    return tip;
+}
+
+static jump_t find_entry_geometry(const uint8_t *image, const uint8_t *left, const uint8_t *right,
+                                  uint16_t rows, uint16_t cols, uint8_t *reason)
+{
+    uint8_t lr = 'N', rr = 'N';
+    jump_t l = geometry_tip_side(image, left, right, rows, cols, TRACK_SIDE_LEFT, &lr);
+    jump_t r = geometry_tip_side(image, right, left, rows, cols, TRACK_SIDE_RIGHT, &rr);
+    jump_t none = {0};
+    if (l.type && r.type) { *reason = 'X'; return none; }
+    if (l.type || r.type) { *reason = '-'; return l.type ? l : r; }
+    *reason = lr != 'N' ? lr : rr;
+    return none;
+}
+
+static void begin_ring(jump_t entry, uint32_t now_us, uint8_t source)
+{
+    status.ring_state = TRACK_RING_ENTER;
+    status.ring_side = (track_side_t)entry.side;
+    status.last_turn_side = (track_side_t)entry.side;
+    status.turn_count = increment(status.turn_count);
+    status.entry_source = source;
+    ring_armed = 0;
+    ring_clear_frames = 0;
+    ring_started_us = stage_started_us = now_us;
+    ring_motion_units = stage_motion_units = 0;
+    entry_jump = entry;
+}
+
+static void observe_entry_geometry(const uint8_t *image, const uint8_t *left, const uint8_t *right,
+                                   uint16_t rows, uint16_t cols, uint32_t now_us)
+{
+    jump_t tip = {0};
+    int dx, dy, tx = scaled_tolerance(TRACK_JUMP_TRACK_X_PX, cols, 188u);
+    int ty = scaled_tolerance(TRACK_JUMP_TRACK_Y_PX, rows, 120u);
+    if (TRACK_RING_GEOM_ENABLE)
+        tip = find_entry_geometry(image, left, right, rows, cols, &status.entry_geometry_reason);
+    if (!tip.type)
     {
-        int x = x0 + (x1 - x0) * (int)(y - y0) / (int)(y1 - y0);
-        if (x < 0) x = 0;
-        if (x >= cols) x = cols - 1;
-        if ((side == TRACK_SIDE_LEFT && x < other[y]) ||
-            (side == TRACK_SIDE_RIGHT && x > other[y]))
-            line[y] = (uint8_t)x;
+        status.entry_geometry_frames = status.entry_geometry_side = 0;
+        memset(&geometry_candidate, 0, sizeof(geometry_candidate));
+        return; // 已确认的几何候选保留至 V 到来或超时，不因尖端移出画面立即取消。
+    }
+    dx = (int)tip.x - geometry_candidate.x; dy = (int)tip.y - geometry_candidate.y;
+    if (tip.side != geometry_candidate.side || dx > tx || dx < -tx || dy > ty || dy < -ty)
+        status.entry_geometry_frames = 1;
+    else if (status.entry_geometry_frames < TRACK_RING_GEOM_CONFIRM_FRAMES)
+        ++status.entry_geometry_frames;
+    geometry_candidate = tip;
+    status.entry_geometry_side = tip.side;
+    status.entry_geometry_x = tip.x; status.entry_geometry_y = (uint8_t)tip.y;
+    if (status.entry_geometry_frames < TRACK_RING_GEOM_CONFIRM_FRAMES) return;
+    if (status.ring_state == TRACK_RING_NORMAL)
+    {
+        status.ring_state = TRACK_RING_APPROACH;
+        status.ring_side = (track_side_t)tip.side;
+        status.entry_source = 2;
+        approach_jump = tip; approach_started_us = now_us;
+    }
+    else if (status.entry_source == 2)
+    {
+        dx = (int)tip.x - approach_jump.x; dy = (int)tip.y - approach_jump.y;
+        tx = scaled_tolerance(TRACK_RING_AV_MAX_X_PX, cols, 188u);
+        ty = scaled_tolerance(TRACK_RING_AV_MAX_Y_PX, rows, 120u);
+        if (tip.side == approach_jump.side && dx <= tx && dx >= -tx && dy <= ty && dy >= -ty)
+            approach_jump = tip; // 同位置尖端可移动，但不延长等待 V 的超时。
     }
 }
 
-/* 出环后近处两侧边线均恢复，才允许回到普通巡线。
- * 检查范围：3/5 图像高度到倒数第 6 行；边线不能贴边，宽度至少 6 像素，
- * 相邻行单侧变化不超过 5 像素。S=4 长时间不退时先看哪条条件未满足。
- * 这里的 6（宽度）、5（平滑阈值）和行范围可按图像核对后调整；
- * 放宽会更早恢复巡线，也可能在边线尚未稳定时提前结束出环。 */
-static uint8_t lane_recovered(const uint8_t *left, const uint8_t *right, uint16_t rows, uint16_t cols)
+/* 出口对侧真实边界的局部拐点；窗口内任一点丢线都不算拐点。 */
+static uint16_t exit_corner(const uint8_t *line, uint16_t rows, uint16_t cols, uint8_t side)
 {
-    uint16_t y;
-    for (y = rows * 3 / 5; y + 5 < rows; ++y)
+    int y, d;
+    for (y = rows * 3 / 4 - 1; y >= (int)rows / 3 + 5; --y)
     {
-        if (left[y] <= 1 || right[y] >= cols - 2 || (int)right[y] - left[y] < 6)
-            return 0;
-        if (y > rows * 3 / 5 &&
-            (((int)left[y] - left[y - 1] > 5) || ((int)left[y - 1] - left[y] > 5) ||
-             ((int)right[y] - right[y - 1] > 5) || ((int)right[y - 1] - right[y] > 5)))
-            return 0;
+        int good = 1;
+        if (y + 5 >= rows) continue;
+        for (d = -5; d <= 5; ++d)
+            if (line[y + d] <= 1 || line[y + d] >= cols - 2) good = 0;
+        for (d = 1; good && d <= 5; ++d)
+        {
+            int a = (int)line[y] - line[y - d], b = (int)line[y] - line[y + d];
+            if (side == TRACK_SIDE_RIGHT) { a = -a; b = -b; }
+            if (a < 0 || b < 0 || (d == 5 && (a < 3 || b < 3))) good = 0;
+        }
+        if (good) return (uint16_t)y;
     }
+    return 0;
+}
+
+/* 从车前近处向上追踪相邻行相连的白段。分岔时按锁定环向选择同一支，
+ * 不把两条路平均；宽白区沿目标侧边界和入环前的逐行宽度估算目标。
+ * 此选择规则为本次试验假设，左环选左支、右环选右支，可在配置中镜像。 */
+static uint8_t exit_path(const uint8_t *image, const uint8_t *mid, uint16_t rows, uint16_t cols,
+                         uint8_t side, uint8_t *target, uint8_t *opening, uint8_t *recovered)
+{
+    int y, prev_l = 0, prev_r = cols - 1, total = 0, samples = 0;
+    int split_rows = 0, wide_rows = 0, good_rows = 0, previous_center = -1;
+    int gap = cols / 16, min_width = cols / 16;
+    int missing_rows = 0, consecutive_missing = 0, have_path = 0;
+    int forward_center = mid[rows - 2], junction_l = 0, junction_r = cols - 1;
+    uint8_t prefer_left = side == TRACK_SIDE_LEFT;
+    if (!TRACK_RING_EXIT_TOWARD_RING) prefer_left = !prefer_left;
+    if (gap < 3) gap = 3;
+    if (min_width < 3) min_width = 3;
+    *opening = *recovered = 0;
+    for (y = rows - 2; y >= (int)rows / 2; --y)
+    {
+        const uint8_t *row = image + y * cols;
+        int x = 0, chosen_l = -1, chosen_r = -1, visible_choices = 0, best_distance = cols + 1;
+        while (x < cols)
+        {
+            int l, r, distance;
+            while (x < cols && row[x] != 255) ++x;
+            l = x;
+            while (x < cols && row[x] == 255) ++x;
+            r = x - 1;
+            if (r - l + 1 < min_width) continue;
+            if (have_path && r + gap >= junction_l && l - gap <= junction_r) ++visible_choices;
+            if (r + gap < prev_l || l - gap > prev_r) continue;
+            distance = (l + r) / 2 - (have_path ? forward_center : mid[y]);
+            if (distance < 0) distance = -distance;
+            if (chosen_l < 0 ||
+                (!have_path || TRACK_RING_EXIT_SELECT_FORWARD ? distance < best_distance :
+                 (prefer_left ? l < chosen_l : r > chosen_r)))
+            {
+                chosen_l = l; chosen_r = r; best_distance = distance;
+            }
+        }
+        if (chosen_l < 0)
+        {
+            ++consecutive_missing; ++missing_rows;
+            if (!have_path || consecutive_missing > TRACK_RING_EXIT_MAX_GAP_ROWS ||
+                missing_rows > TRACK_RING_EXIT_MAX_MISSING_ROWS) return 0;
+            continue; // 保留最后一行真实白段，只跨短缺口，不扩大横向搜索区。
+        }
+        consecutive_missing = 0;
+        if (!have_path) { junction_l = chosen_l; junction_r = chosen_r; }
+        else
+        {
+            if (chosen_l < junction_l) junction_l = chosen_l;
+            if (chosen_r > junction_r) junction_r = chosen_r;
+        }
+        have_path = 1;
+        prev_l = chosen_l; prev_r = chosen_r;
+        if (y > rows * 5 / 6 &&
+            (chosen_r - chosen_l + 1) * 4 <= (reference_width[y] ? reference_width[y] : cols / 2) * 5)
+            forward_center = (chosen_l + chosen_r) / 2;
+        if (y <= rows * 3 / 4)
+        {
+            int width = chosen_r - chosen_l + 1;
+            int ref = reference_width[y] ? reference_width[y] : cols / 2;
+            int center = (chosen_l + chosen_r) / 2;
+            int continuous = previous_center < 0 ||
+                             (center - previous_center <= gap && previous_center - center <= gap);
+            // 分叉存在性与已选支路连通性分开：选定一支后，另一支仍是出口几何证据。
+            if (visible_choices > 1) ++split_rows;
+            if (width * 4 > ref * 5)
+            {
+                if (chosen_l > 0 && chosen_r + 1 < cols) ++wide_rows;
+                center = TRACK_RING_EXIT_SELECT_FORWARD ? forward_center :
+                         (prefer_left ? chosen_l + ref / 2 : chosen_r - ref / 2);
+            }
+            if (center < chosen_l) center = chosen_l;
+            if (center > chosen_r) center = chosen_r;
+            if (chosen_l > 0 && chosen_r + 1 < cols && visible_choices == 1 && continuous &&
+                width * 5 >= ref * 3 && width * 5 <= ref * 7 &&
+                (int)mid[y] - center <= gap && center - (int)mid[y] <= gap)
+                ++good_rows;
+            previous_center = center;
+            total += center; ++samples;
+        }
+    }
+    if (!samples || samples * 100 < (rows * 3 / 4 - rows / 2 + 1) * TRACK_RING_EXIT_MIN_COVER_PERCENT) return 0;
+    *target = (uint8_t)(total / samples);
+    *opening = (split_rows >= 3 ? 1u : 0u) | (wide_rows >= 3 ? 2u : 0u);
+    *recovered = good_rows == samples && !*opening && missing_rows == 0;
     return 1;
 }
 
-static void update_ring(uint16_t rows, uint16_t cols, uint8_t *left, uint8_t *right, uint32_t now_us)
+static void update_ring(const uint8_t *image, const uint8_t *left, const uint8_t *mid,
+                        const uint8_t *right, uint16_t rows, uint16_t cols, uint32_t now_us)
 {
-    /* V 阈值分阶段：遇环前/遇环用 V_PX，入环用 V_ENTER_PX，
-     * 环内和出环用 V_INSIDE_PX。减小会检出更多跳变，不一定更容易出环。 */
-    int v_threshold = status.ring_state >= TRACK_RING_INSIDE ? TRACK_JUMP_V_INSIDE_PX :
-                      status.ring_state == TRACK_RING_ENTER ? TRACK_JUMP_V_ENTER_PX : TRACK_JUMP_V_PX;
-    jump_t lj = find_jump(left, rows, cols, TRACK_SIDE_LEFT, v_threshold);
-    jump_t rj = find_jump(right, rows, cols, TRACK_SIDE_RIGHT, v_threshold);
-    jump_t jump = {0, 0, 0, 0};
-    uint8_t event, opposite_side;
-    uint16_t corner = 0;
-    uint8_t *opposite;
-
-    /* 双侧同时跳变更像交叉口，不用于环岛跳变事件。
-     * 若真环岛也出现双侧跳变，先看扫线是否异常，不要直接取消此过滤。 */
-    if (!!lj.type != !!rj.type) jump = lj.type ? lj : rj;
-    event = new_event(jump);
-    opposite_side = status.ring_side == TRACK_SIDE_LEFT ? TRACK_SIDE_RIGHT : TRACK_SIDE_LEFT;
-    opposite = opposite_side == TRACK_SIDE_LEFT ? left : right;
-    if (status.ring_side != TRACK_SIDE_NONE)
-        corner = find_extremum(opposite, rows, cols, opposite_side);
-
-    /* 超时会退出环岛并进入冷却，不会自动停车。
-     * 正常过环也超时：先查卡住阶段，再按实测耗时核对两个超时值。 */
-    if (status.ring_state != TRACK_RING_NORMAL &&
-        ((uint32_t)(now_us - stage_start_us) > TRACK_STAGE_TIMEOUT_US ||
-         (uint32_t)(now_us - ring_start_us) > TRACK_RING_TIMEOUT_US))
+    uint16_t v_min_row = status.ring_state < TRACK_RING_ENTER ?
+        rows * TRACK_JUMP_V_MIN_ROW_PERCENT / 100u : 0u;
+    jump_t lj = find_jump(left, rows, cols, TRACK_SIDE_LEFT, TRACK_JUMP_V_PX, v_min_row);
+    jump_t rj = find_jump(right, rows, cols, TRACK_SIDE_RIGHT, TRACK_JUMP_V_PX, v_min_row);
+    jump_t jump = {0};
+    uint8_t event;
+    if (status.ring_state >= TRACK_RING_ENTER)
     {
-        status.ring_timeouts = increment(status.ring_timeouts);
-        reset_ring();
-        cooldown_active = 1;
-        cooldown_start_us = now_us;
+        uint8_t target = 0, opening = 0, recovered = 0;
+        uint8_t opposite_side = status.ring_side == TRACK_SIDE_LEFT ? TRACK_SIDE_RIGHT : TRACK_SIDE_LEFT;
+        const uint8_t *opposite = opposite_side == TRACK_SIDE_LEFT ? left : right;
+        uint16_t corner = exit_corner(opposite, rows, cols, opposite_side);
+        uint8_t valid = exit_path(image, mid, rows, cols, status.ring_side, &target, &opening, &recovered);
+        status.exit_corner_row = (uint8_t)corner;
+        status.exit_opening = opening;
+        status.exit_path_valid = valid;
+        status.exit_block_reason = '-';
+        if (status.ring_state == TRACK_RING_ENTER)
+        {
+            jump_t same_side = status.ring_side == TRACK_SIDE_LEFT ? lj : rj;
+            int dy = (int)same_side.y - entry_jump.y, dx = (int)same_side.x - entry_jump.x;
+            uint8_t entrance_present = same_side.type == 2 &&
+                dy <= rows / 12 && dy >= -(int)(rows / 12) &&
+                dx <= cols / 12 && dx >= -(int)(cols / 12);
+            entry_clear_frames = !entrance_present && !status.zebra_blocked ? increment(entry_clear_frames) : 0;
+            if (entry_clear_frames >= TRACK_RING_ENTRY_CLEAR_FRAMES) status.exit_armed = 1;
+            if ((uint32_t)(now_us - ring_started_us) < TRACK_RING_ENTRY_GUARD_MS * 1000u ||
+                ring_motion_units < (uint64_t)TRACK_RING_REFERENCE_SPEED * TRACK_RING_TURN_MS * 2000u)
+                status.exit_block_reason = 'T';
+            else if (!status.exit_armed) status.exit_block_reason = 'A';
+            else if (status.zebra_blocked) status.exit_block_reason = 'B';
+            else if (!valid) status.exit_block_reason = 'P';
+            else if (!opening) status.exit_block_reason = 'O';
+            else if (!corner && !(opening & 1u)) status.exit_block_reason = 'C';
+            // 明确分叉可独立作几何证据；仅变宽仍需拐点，不把整块白区当出口。
+            exit_frames = status.exit_block_reason == '-' ? increment(exit_frames) : 0;
+            status.exit_votes = exit_frames;
+            if (exit_frames >= TRACK_RING_EXIT_CONFIRM_FRAMES)
+            {
+                status.ring_state = TRACK_RING_EXIT;
+                stage_started_us = now_us;
+                stage_motion_units = ring_motion_units;
+                status.exit_guide_mid = target;
+                status.exit_guide_valid = 1;
+            }
+        }
+        else
+        {
+            int delta = (int)target - status.exit_guide_mid;
+            if (!valid || delta > cols / 8 || delta < -(int)(cols / 8)) valid = 0;
+            status.exit_guide_valid = valid;
+            if (!valid) status.exit_block_reason = status.exit_path_valid ? 'D' : 'P';
+            if (valid) status.exit_guide_mid = target;
+            if (status.ring_state == TRACK_RING_EXIT)
+            {
+                if (ring_motion_units - stage_motion_units >=
+                    (uint64_t)TRACK_RING_REFERENCE_SPEED * TRACK_RING_EXIT_HOLD_MS * 2000u)
+                {
+                    status.ring_state = TRACK_RING_GUIDE;
+                    stage_started_us = now_us;
+                    recover_frames = 0;
+                }
+            }
+            else
+            {
+                recover_frames = valid && recovered && !corner && !lj.type && !rj.type &&
+                                 !status.zebra_blocked ? increment(recover_frames) : 0;
+                if (recover_frames >= TRACK_RING_RECOVER_FRAMES &&
+                    (uint32_t)(now_us - stage_started_us) >= TRACK_RING_BLEND_MS * 1000u)
+                    TrackElements_FinishTurn(now_us);
+            }
+        }
         return;
     }
-
-    switch (status.ring_state)
+    // 入环前缓存可信宽度；检测到跳变的帧不覆盖，避免拿岔路宽度当正常赛道。
+    if (status.ring_state == TRACK_RING_NORMAL && !lj.type && !rj.type)
     {
-    case TRACK_RING_NORMAL:
-        /* S=0 -> 1：单侧 A 跳变被连续确认，锁定左环/右环方向。 */
-        if (event && jump.type == 1)
-        {
-            status.ring_side = (track_side_t)jump.side;
-            ring_start_us = now_us;
-            set_state(TRACK_RING_APPROACH, now_us);
-        }
-        break;
-    case TRACK_RING_APPROACH:
-        /* S=1 -> 2：同侧 V 跳变确认；卡在这里优先查 TRACK_JUMP_V_PX。 */
-        if (event && jump.side == status.ring_side && jump.type == 2)
-            set_state(TRACK_RING_ENTER, now_us);
-        break;
-    case TRACK_RING_ENTER:
-        /* S=2 -> 3：后续同侧新事件为 V，或累计两个新事件，再满足最短停留时间。
-         * 进入 S=2 的那次 V 不在这里重复计数，持续不变的 V 也不是新事件。 */
-        if (event && jump.side == status.ring_side)
-        {
-            enter_events = increment(enter_events);
-            if (jump.type == 2 || enter_events >= 2) enter_ready = 1;
-        }
-        /* 提前确认的事件保留到最短阶段时间结束，避免短间隔特征被丢掉。 */
-        if (enter_ready && (uint32_t)(now_us - stage_start_us) >= TRACK_MIN_STAGE_US)
-            set_state(TRACK_RING_INSIDE, now_us);
-        break;
-    case TRACK_RING_INSIDE:
-        /* S=3 -> 4：有效单侧跳变消失且对侧存在拐点，连续确认并满足最短时间。
-         * V_INSIDE_PX 太小可能持续检出跳变、延迟出环；太大可能提前判无跳变。
-         * jump.type=0 也可能是双侧跳变被过滤，需结合 lj/rj 和边线图判断。 */
-        exit_frames = !jump.type && corner ? increment(exit_frames) : 0;
-        if (exit_frames >= TRACK_EVENT_FRAMES &&
-            (uint32_t)(now_us - stage_start_us) >= TRACK_MIN_STAGE_US)
-            set_state(TRACK_RING_EXIT, now_us);
-        break;
-    case TRACK_RING_EXIT:
-        /* S=4 -> 0：两侧跳变及对侧拐点均消失、边线恢复，连续确认后结束。
-         * 过早结束可增大 TRACK_EXIT_CLEAR_FRAMES；太晚先查恢复条件再减小。 */
-        exit_clear_frames = !lj.type && !rj.type && !corner && lane_recovered(left, right, rows, cols) ?
-                            increment(exit_clear_frames) : 0;
-        if (exit_clear_frames >= TRACK_EXIT_CLEAR_FRAMES &&
-            (uint32_t)(now_us - stage_start_us) >= TRACK_MIN_STAGE_US)
-        {
-            reset_ring();
-            cooldown_active = 1;
-            cooldown_start_us = now_us;
-        }
-        break;
-    default:
-        reset_ring();
-        break;
+        uint16_t y;
+        for (y = 0; y < rows; ++y)
+            if (left[y] > 1 && right[y] < cols - 2 && right[y] > left[y] &&
+                right[y] - left[y] >= cols / 8 && right[y] - left[y] <= cols * 4 / 5)
+                reference_width[y] = right[y] - left[y];
     }
-
-    /* 入环修环岛同侧，环内修对侧；锚点连到该侧图像底角。
-     * 丢特征时最多沿用 TRACK_PATCH_HOLD_US：短则容易断补线，长则旧线拖尾。
-     * 补线方向不合理时先查 ring_side 和锚点，保持时间不能修正错误几何。 */
-    if (status.ring_state == TRACK_RING_ENTER || status.ring_state == TRACK_RING_INSIDE)
+    if (!ring_armed)
     {
-        uint8_t side = status.ring_state == TRACK_RING_ENTER ? (uint8_t)status.ring_side : opposite_side;
-        if (jump.type && (status.ring_state == TRACK_RING_INSIDE || jump.side == status.ring_side))
-        {
-            patch_x = jump.x; patch_y = jump.y; patch_us = now_us; patch_valid = 1;
-        }
-        if (patch_valid && (uint32_t)(now_us - patch_us) <= TRACK_PATCH_HOLD_US)
-            repair(side == TRACK_SIDE_LEFT ? left : right, side == TRACK_SIDE_LEFT ? right : left,
-                   rows, cols, side, rows - 1, side == TRACK_SIDE_LEFT ? 0 : cols - 1, patch_y, patch_x);
+        ring_clear_frames = !lj.type && !rj.type ? increment(ring_clear_frames) : 0;
+        if (ring_clear_frames < TRACK_EVENT_FRAMES) { status.entry_geometry_frames = 0; return; }
+        ring_armed = 1;
     }
-    else if (status.ring_state == TRACK_RING_EXIT)
+    if (cooldown_active)
     {
-        /* 修复原版把列坐标当行下标的问题，左右出环使用对称补线。
-         * 拐点短暂丢失只保留旧锚点，不随意画整幅斜线。
-         * 出口补线锚点需在 rows/4 下方，另一端指向 rows/4 行的对面图像边缘；
-         * 出环补线过陡/过缓时核对这两个端点，调行比例会改变几何形状，
-         * 应结合画面验证，不要直接用舵机增益掩盖补线错误。 */
-        if (corner > rows / 4)
+        if ((uint32_t)(now_us - cooldown_start_us) < TRACK_RING_COOLDOWN_US) { status.entry_geometry_frames = 0; return; }
+        cooldown_active = 0;
+    }
+    if (lj.type && rj.type)
+    {
+        candidate_key = candidate_frames = 0;
+        status.entry_geometry_frames = 0;
+        return;
+    }
+    observe_entry_geometry(image, left, right, rows, cols, now_us);
+    if (lj.type || rj.type) jump = lj.type ? lj : rj;
+    if (status.ring_state == TRACK_RING_APPROACH && jump.type)
+    {
+        int dx = (int)jump.x - approach_jump.x, dy = (int)jump.y - approach_jump.y;
+        int tx = scaled_tolerance(TRACK_RING_AV_MAX_X_PX, cols, 188u);
+        int ty = scaled_tolerance(TRACK_RING_AV_MAX_Y_PX, rows, 120u);
+        if (jump.side != approach_jump.side ||
+            dx > tx || dx < -tx || dy > ty || dy < -ty)
         {
-            patch_x = opposite[corner]; patch_y = corner; patch_us = now_us; patch_valid = 1;
+            candidate_key = candidate_frames = 0;
+            memset(&candidate_jump, 0, sizeof(candidate_jump));
+            return; // 不用另一侧或相距很远的结构续接已锁定的 A。
         }
-        if (patch_valid && (uint32_t)(now_us - patch_us) <= TRACK_PATCH_HOLD_US)
-            repair(opposite, opposite_side == TRACK_SIDE_LEFT ? right : left, rows, cols,
-                   opposite_side, patch_y, patch_x, rows / 4,
-                   opposite_side == TRACK_SIDE_RIGHT ? 0 : cols - 1);
+    }
+    event = new_event(jump, rows, cols);
+    if (status.ring_state == TRACK_RING_APPROACH && jump.type == 1 &&
+        jump.side == approach_jump.side && candidate_frames >= TRACK_EVENT_FRAMES)
+        approach_jump = jump; // 同一 A 在画面中缓慢移动时继续跟踪，不刷新超时时间。
+    if (event)
+    {
+        status.last_jump_type = jump.type;
+        status.last_jump_side = (track_side_t)jump.side;
+    }
+    if (event && jump.type == 1 && TRACK_RING_REQUIRE_AV)
+    {
+        status.ring_state = TRACK_RING_APPROACH;
+        status.ring_side = (track_side_t)jump.side;
+        approach_jump = jump;
+        approach_started_us = now_us;
+        status.entry_source = 1;
+    }
+    if (event && jump.type == 2 &&
+        (!TRACK_RING_REQUIRE_AV || (status.ring_state == TRACK_RING_APPROACH && status.entry_source != 0 &&
+         jump.side == approach_jump.side &&
+         (uint32_t)(now_us - approach_started_us) < TRACK_RING_APPROACH_TIMEOUT_MS * 1000u)))
+    {
+        begin_ring(jump, now_us, status.entry_source ? status.entry_source : 1u);
     }
 }
 
 void TrackElements_Process(const uint8_t *image, uint16_t rows, uint16_t cols,
-                           uint8_t *left, uint8_t *mid, uint8_t *right,
+                           const uint8_t *left, const uint8_t *mid, const uint8_t *right,
                            uint32_t now_us, uint8_t running)
 {
-    uint16_t y;
-    uint8_t left_before[255], right_before[255];
     uint8_t zebra = 0;
     if (!image || !left || !mid || !right || rows < 24 || rows > 255 || cols < 24 || cols > 255)
         return;
-    if (!running)
-    {
-        was_running = 0;
-        reset_ring();
-        return; /* 停车后保留斑马线次数和停车锁存，显式重新起跑时才清除。 */
-    }
+    TrackElements_Tick(now_us, running);
+    if (!running) return;
     if (!was_running)
     {
         TrackElements_Init();
         was_running = 1;
         start_us = now_us;
     }
-    memcpy(left_before, left, rows);
-    memcpy(right_before, right, rows);
-    /* 斑马线检测优先：检测到斑马线（含候选帧）或停车锁存时，清除环岛状态。
-     * 若 S 异常归零但超时数未增加，检查斑马线误检及 running 是否变为 0。 */
-    if (TRACK_ZEBRA_ENABLE) zebra = update_zebra(image, rows, cols, now_us);
-    if (zebra || status.stop_requested)
-        reset_ring();
-    else if (TRACK_RING_ENABLE && (uint32_t)(now_us - start_us) >= TRACK_STARTUP_US)
-    {
-        if (cooldown_active && (uint32_t)(now_us - cooldown_start_us) >= TRACK_RING_COOLDOWN_US)
-            cooldown_active = 0;
-        if (!cooldown_active) update_ring(rows, cols, left, right, now_us);
-    }
-    /* 双边有效或本行实际被环岛补线修改时才重算均值。
-     * 缺线且未补线的行保留扫线估计中线，不能用 (0+cols-1)/2 强制回正。 */
-    for (y = 0; y < rows; ++y)
-        if ((left[y] > 1 && right[y] < cols - 2) ||
-            left[y] != left_before[y] || right[y] != right_before[y])
-            mid[y] = (uint8_t)(((uint16_t)left[y] + right[y]) / 2u);
+    if (TRACK_ZEBRA_ENABLE) zebra = update_zebra(image, mid, rows, cols, now_us);
+    status.zebra_blocked = zebra;
+    if (status.stop_requested) reset_ring();
+    else if (zebra && status.ring_state < TRACK_RING_ENTER)
+        reset_ring(); // 候选阶段遇斑马线立即取消，不能跨过 B=1 累积 A/V。
+    else if (zebra && status.ring_state == TRACK_RING_ENTER &&
+             (uint32_t)(now_us - ring_started_us) <= TRACK_RING_ENTRY_GUARD_MS * 1000u)
+        TrackElements_FinishTurn(now_us); // 初始验证期出现斑马线，取消误入环而不继续锁舵。
+    else if (TRACK_RING_ENABLE && (uint32_t)(now_us - start_us) >= TRACK_STARTUP_US &&
+             (!zebra || status.ring_state != TRACK_RING_NORMAL))
+        update_ring(image, left, mid, right, rows, cols, now_us);
+    /* 不修改任何图像、边线或中线，普通巡线完全使用扫线输出。 */
 }

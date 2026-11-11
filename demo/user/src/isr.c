@@ -37,8 +37,8 @@
 #include "main.h"
 #include "zf_common_headfile.h"
 
-int16 encoder_data_1 = 0;
-int16 encoder_data_2 = 0;
+volatile int16 encoder_data_1 = 0;
+volatile int16 encoder_data_2 = 0;
 int16 encoder_data_3 = 0;
 int16 encoder_data_4 = 0;
 

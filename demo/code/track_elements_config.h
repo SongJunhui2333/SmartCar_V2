@@ -2,44 +2,79 @@
 #ifndef TRACK_ELEMENTS_CONFIG_H
 #define TRACK_ELEMENTS_CONFIG_H
 
-/* 环岛调参表：像素阈值对应当前 188×120 原始图像；改分辨率/视角需重新核对。
- * 建议先记录屏幕 S/D、原始边线和补线，再按卡住阶段每次只改一个参数。
- * “增大/减小”仅说明当前判定逻辑的方向，不代表实车一定更稳定。
- * PX 为像素；FRAMES 为实际处理的连续图像帧；US 为微秒，1000000 us = 1 s。
- * 帧数不能直接当作毫秒：帧率随采集、处理和显示耗时变化。
- * 这里只改注释，下面所有默认数值保持原样。 */
-/* 环岛识别/补线总开关：1 开，0 关；调参前先确认已开启。 */
+/* 本版：单侧 V 连续确认后直接打角，不识别 A，不等待几何入口。原始三条线只读。 */
 #define TRACK_RING_ENABLE          1
-/* 斑马线总开关：1 开，0 关；斑马线候选/已确认时会抑制环岛。 */
 #define TRACK_ZEBRA_ENABLE         1
-/* 遇环 A 跳变阈值：S=0 漏检可减小，弯道误入 S=1 可增大；使用严格 >。 */
-#define TRACK_JUMP_A_PX            30
-/* 普通/遇环 V 阈值：S=1 卡住且 V 幅度不足可减小，噪声误入 S=2 可增大。 */
+/* A 阈值保留现场设置；本版 TRACK_RING_REQUIRE_AV=0，A 完全不参与跳变识别。 */
+#define TRACK_JUMP_A_PX            10
+/* V 要求严格大于 20 个横向像素（至少 21）；连续确认后直接进入 CIRCLE。 */
 #define TRACK_JUMP_V_PX            20
-/* 入环 V 阈值：S=2 后续 V 漏检可减小；仍需独立新事件，持续同一 V 不重复计数。 */
-#define TRACK_JUMP_V_ENTER_PX      15
-/* 环内/出环 V 阈值：减小更易检出 V，但残留跳变可能拖延 S=3->4 或 S=4->0。 */
-#define TRACK_JUMP_V_INSIDE_PX     10
-/* 跳变事件及环内出口确认帧数：增大抗抖但更慢，减小响应快但易误判；范围 1~255。 */
+#define TRACK_RING_REQUIRE_AV     0
+/* A→V 兼容参数，本版不用此候选等待时间。 */
+#define TRACK_RING_APPROACH_TIMEOUT_MS 1500u
+/* 检测上沿占原图高度百分比：34 对应 120 行原图第 40 行。
+ * 保留两帧确认、双侧跳变排除与顶部背景屏蔽。 */
+#define TRACK_JUMP_SCAN_TOP_PERCENT 34
+/* V 位置回到共同扫描上沿：34%，120 行时特征 y=40..117，取消此前 65% 限制。
+ * 调整上面的 TRACK_JUMP_SCAN_TOP_PERCENT：增大更靠下/更晚，减小更靠上/更早。 */
+#define TRACK_JUMP_V_MIN_ROW_PERCENT TRACK_JUMP_SCAN_TOP_PERCENT
 #define TRACK_EVENT_FRAMES         2
-/* 出环恢复连续帧数：S=4 过早归零可增大；迟迟不归零先查 lane_recovered()，再考虑减小。 */
-#define TRACK_EXIT_CLEAR_FRAMES    6
-/* 起跑后环岛屏蔽 1 s：起点误判可增大，起跑很快遇环却漏检可减小；不屏蔽斑马线。 */
+/* 连续帧必须跟踪同一位置的跳变，单位为 188×120 原图像素。 */
+#define TRACK_JUMP_TRACK_X_PX      12
+#define TRACK_JUMP_TRACK_Y_PX      8
+/* A→V 兼容参数，本版不要求 A/V 位置关联；V 自身仍需逐帧位置连续。 */
+#define TRACK_RING_AV_MAX_X_PX     32
+#define TRACK_RING_AV_MAX_Y_PX     32
+/* 关闭几何入口候选，直接 V 模式不使用 G 或几何尖端作为入环条件。 */
+#define TRACK_RING_GEOM_ENABLE          0
+#define TRACK_RING_GEOM_CONFIRM_FRAMES  3
+/* 以下像素阈值按 188×120 原图缩放。 */
+#define TRACK_RING_GEOM_MIN_TIP_PX      12
+#define TRACK_RING_GEOM_SHOULDER_ROWS   10
+#define TRACK_RING_GEOM_MIN_RISE_PX     4
+#define TRACK_RING_GEOM_OPEN_ROWS       6
+#define TRACK_RING_GEOM_OUTER_SPAN      20
+#define TRACK_RING_GEOM_OUTER_ERROR_PX  4
+#define TRACK_RING_GEOM_WHITE_PERCENT   85
+/* 起跑屏蔽 1 s；一次动作后冷却 1 s，还需两侧特征先连续消失才能再次触发。 */
 #define TRACK_STARTUP_US           1000000u
-/* S=2、3、4 各阶段最短停留 200 ms：过早切换可增大，真实特征已满足仍等待可减小。 */
-#define TRACK_MIN_STAGE_US         200000u
-/* 任一非普通阶段超过 6 s 强制复位：先查识别为何卡住，正常慢速确实超时再增大。 */
-#define TRACK_STAGE_TIMEOUT_US     6000000u
-/* 从遇环起总时长超过 15 s 强制复位：两个超时条件任一满足即复位，不会自动停车。 */
-#define TRACK_RING_TIMEOUT_US      15000000u
-/* 正常出环/超时后屏蔽 1 s：同一环重复识别可增大，相邻环太近被漏检可减小。 */
 #define TRACK_RING_COOLDOWN_US     1000000u
-/* 补线锚点最长沿用 150 ms：短暂丢点造成断补线可增大，旧线拖尾/拉偏可减小。 */
-#define TRACK_PATCH_HOLD_US        150000u
 
-/* 斑马线参数：若环岛 S 无超时却突然归零，也要排查斑马线误检。 */
+/* 打角幅度（不是舵机动作速度）：从中位到该侧标定端点的百分比，100 为端点。
+ * 已是 100 且端点已实测，不能继续增大；触发早晚调 TRACK_JUMP_SCAN_TOP_PERCENT。 */
+#define TRACK_RING_TURN_PERCENT    100
+/* 按参考速度计的等效环内行程：40 计数/10 ms 时约 1200 ms。
+ * 使用实际编码器反馈累积；车速变化时不会把固定毫秒数当固定位置。
+ * 这是无厘米换算时的初始试验值，不等于已标定的完整一圈行程。
+ * 调大=更晚允许出环，调小=更早允许出环；到达此行程仍须确认出口才退出 CIRCLE。 */
+#define TRACK_RING_REFERENCE_SPEED 40
+#define TRACK_RING_TURN_MS         1200u
+/* 入环后至少 300 ms 不确认出口，防止把入口立即当出口。 */
+#define TRACK_RING_ENTRY_GUARD_MS  300u
+/* 出口确认后再走参考速度下 300 ms 的等效行程，再交给出口引导。
+ * 调大=确认出口后继续打角更久；调小=更早进入 GUIDE。 */
+#define TRACK_RING_EXIT_HOLD_MS    300u
+#define TRACK_RING_EXIT_CONFIRM_FRAMES 3
+#define TRACK_RING_ENTRY_CLEAR_FRAMES  3
+#define TRACK_RING_RECOVER_FRAMES      4
+/* 路径最多跨过连续 2 行、总计 3 行缺失；长黑区仍拒绝。 */
+#define TRACK_RING_EXIT_MAX_GAP_ROWS    2
+#define TRACK_RING_EXIT_MAX_MISSING_ROWS 3
+#define TRACK_RING_EXIT_MIN_COVER_PERCENT 85
+/* 1 优先延续车前近处道路方向，适用于相切环岛主路出口；0 用下面的左右支规则。 */
+#define TRACK_RING_EXIT_SELECT_FORWARD 1
+/* 防止找不到出口而持续绕圈：超时请求停车；不是自动恢复普通巡线。 */
+#define TRACK_RING_TIMEOUT_MS      6000u
+/* 当前试验：左环优先左支、右环优先右支；0 则镜像选择另一支。需实车核对出口。 */
+#define TRACK_RING_EXIT_TOWARD_RING 1
+/* 出口保持结束后，向实时出口引导角度平滑交接的时间。 */
+#define TRACK_RING_BLEND_MS        300u
+
+/* 斑马线参数：候选或已确认时抑制环岛触发，保留现有计数/停车行为。 */
 /* 每条检测行至少 7 次黑白跳变：误检可增大，漏检可减小；三行中至少两行满足。 */
 #define TRACK_ZEBRA_TRANSITIONS    7
+/* 只在估计赛道内部窗口统计跳变，不把整幅图的路外杂物计为斑马线。 */
+#define TRACK_ZEBRA_ROI_PERCENT    75
 /* 斑马线连续 3 帧确认：增大减少短噪声计数，但未确认的候选帧也会抑制环岛。 */
 #define TRACK_ZEBRA_CONFIRM_FRAMES 3
 /* 连续 3 帧未达标才判离开：同一区域重复计数可增大，邻近两处被合并可减小。 */
@@ -48,13 +83,54 @@
 #define TRACK_ZEBRA_REARM_US       700000u
 /* 计数在确认进入斑马线区域时发生，停车后保留显示，重新起跑时清零。 */
 /* 0 只检测计数；1 首次确认即请求停车；2 第二次确认请求停车，按实际发车位置选择。 */
-#define TRACK_ZEBRA_STOP_COUNT     2
+/* 暂时关闭斑马线自动停车；恢复时改回 2。 */
+// #define TRACK_ZEBRA_STOP_COUNT     2
+#define TRACK_ZEBRA_STOP_COUNT     0
 
-#if TRACK_EVENT_FRAMES < 1 || TRACK_EVENT_FRAMES > 255 || \
-    TRACK_EXIT_CLEAR_FRAMES < 1 || TRACK_EXIT_CLEAR_FRAMES > 255 || \
+#if TRACK_RING_TURN_PERCENT < 1 || TRACK_RING_TURN_PERCENT > 100 || \
+    TRACK_RING_TURN_MS < 1 || TRACK_RING_TURN_MS > 10000 || \
+    TRACK_RING_REFERENCE_SPEED < 1 || TRACK_RING_REFERENCE_SPEED > 1000 || \
+    TRACK_RING_ENTRY_GUARD_MS < 1 || TRACK_RING_ENTRY_GUARD_MS > 10000 || \
+    TRACK_RING_BLEND_MS < 1 || TRACK_RING_BLEND_MS > 10000 || \
+    TRACK_RING_EXIT_HOLD_MS < 1 || TRACK_RING_EXIT_HOLD_MS > 10000 || \
+    TRACK_RING_TIMEOUT_MS <= TRACK_RING_TURN_MS + TRACK_RING_EXIT_HOLD_MS || \
+    TRACK_RING_TIMEOUT_MS > 60000 || \
+    TRACK_RING_EXIT_TOWARD_RING < 0 || TRACK_RING_EXIT_TOWARD_RING > 1 || \
+    TRACK_RING_EXIT_SELECT_FORWARD < 0 || TRACK_RING_EXIT_SELECT_FORWARD > 1 || \
+    TRACK_RING_EXIT_MAX_GAP_ROWS < 0 || TRACK_RING_EXIT_MAX_GAP_ROWS > 5 || \
+    TRACK_RING_EXIT_MAX_MISSING_ROWS < TRACK_RING_EXIT_MAX_GAP_ROWS || \
+    TRACK_RING_EXIT_MAX_MISSING_ROWS > 10 || \
+    TRACK_RING_EXIT_MIN_COVER_PERCENT < 50 || TRACK_RING_EXIT_MIN_COVER_PERCENT > 100
+#error "Invalid direct ring turn configuration"
+#endif
+
+#if TRACK_RING_GEOM_ENABLE < 0 || TRACK_RING_GEOM_ENABLE > 1 || \
+    TRACK_RING_GEOM_CONFIRM_FRAMES < 3 || TRACK_RING_GEOM_CONFIRM_FRAMES > 255 || \
+    TRACK_RING_GEOM_MIN_TIP_PX < 3 || TRACK_RING_GEOM_MIN_TIP_PX > 100 || \
+    TRACK_RING_GEOM_SHOULDER_ROWS < 3 || TRACK_RING_GEOM_SHOULDER_ROWS > 30 || \
+    TRACK_RING_GEOM_MIN_RISE_PX < 1 || TRACK_RING_GEOM_MIN_RISE_PX > 50 || \
+    TRACK_RING_GEOM_OPEN_ROWS < 3 || TRACK_RING_GEOM_OPEN_ROWS > 20 || \
+    TRACK_RING_GEOM_OUTER_SPAN < 10 || TRACK_RING_GEOM_OUTER_SPAN > 40 || \
+    TRACK_RING_GEOM_OUTER_ERROR_PX < 1 || TRACK_RING_GEOM_OUTER_ERROR_PX > 20 || \
+    TRACK_RING_GEOM_WHITE_PERCENT < 50 || TRACK_RING_GEOM_WHITE_PERCENT > 100 || \
+    TRACK_RING_REQUIRE_AV < 0 || TRACK_RING_REQUIRE_AV > 1 || \
+    TRACK_RING_APPROACH_TIMEOUT_MS < 1 || TRACK_RING_APPROACH_TIMEOUT_MS > 10000 || \
+    TRACK_ZEBRA_ROI_PERCENT < 25 || TRACK_ZEBRA_ROI_PERCENT > 100 || \
+    TRACK_JUMP_SCAN_TOP_PERCENT < 1 || TRACK_JUMP_SCAN_TOP_PERCENT > 90 || \
+    TRACK_JUMP_V_MIN_ROW_PERCENT < TRACK_JUMP_SCAN_TOP_PERCENT || TRACK_JUMP_V_MIN_ROW_PERCENT > 90 || \
+    TRACK_JUMP_TRACK_X_PX < 1 || TRACK_JUMP_TRACK_X_PX > 254 || \
+    TRACK_JUMP_TRACK_Y_PX < 1 || TRACK_JUMP_TRACK_Y_PX > 254 || \
+    TRACK_RING_AV_MAX_X_PX < 1 || TRACK_RING_AV_MAX_X_PX > 254 || \
+    TRACK_RING_AV_MAX_Y_PX < 1 || TRACK_RING_AV_MAX_Y_PX > 254 || \
+    TRACK_JUMP_A_PX < 1 || TRACK_JUMP_A_PX > 254 || \
+    TRACK_JUMP_V_PX < 1 || TRACK_JUMP_V_PX > 254 || \
+    TRACK_EVENT_FRAMES < 1 || TRACK_EVENT_FRAMES > 255 || \
     TRACK_ZEBRA_CONFIRM_FRAMES < 1 || TRACK_ZEBRA_CONFIRM_FRAMES > 255 || \
     TRACK_ZEBRA_CLEAR_FRAMES < 1 || TRACK_ZEBRA_CLEAR_FRAMES > 255 || \
-    TRACK_ZEBRA_STOP_COUNT < 0 || TRACK_ZEBRA_STOP_COUNT > 255
+    TRACK_ZEBRA_STOP_COUNT < 0 || TRACK_ZEBRA_STOP_COUNT > 255 || \
+    TRACK_RING_EXIT_CONFIRM_FRAMES < 1 || TRACK_RING_EXIT_CONFIRM_FRAMES > 255 || \
+    TRACK_RING_ENTRY_CLEAR_FRAMES < 1 || TRACK_RING_ENTRY_CLEAR_FRAMES > 255 || \
+    TRACK_RING_RECOVER_FRAMES < 1 || TRACK_RING_RECOVER_FRAMES > 255
 #error "Invalid track element confirmation/count configuration"
 #endif
 

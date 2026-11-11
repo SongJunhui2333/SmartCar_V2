@@ -133,10 +133,22 @@ static void process_command(char *line)
     if (!strcmp(name, "elements"))
     {
         const track_elements_status_t *elements = TrackElements_Status();
-        printf("# ELEMENT state=%u side=%u zebra=%u present=%u stop=%u timeout=%u\n",
+        printf("# ELEMENT state=%u side=%u zebra=%u present=%u stop=%u turns=%u last_side=%u turn_ms=%u jump=%u jump_side=%u zebra_blocked=%u transitions=%u exit_votes=%u exit_armed=%u corner=%u guide_valid=%u guide_mid=%u timeouts=%u opening=%u path=%u blocked=%c travel=%lu measured=%.2f entry_source=%u geo_frames=%u geo_side=%u geo_x=%u geo_y=%u geo_reason=%c\n",
                (unsigned)elements->ring_state, (unsigned)elements->ring_side,
                (unsigned)elements->zebra_count, (unsigned)elements->zebra_present,
-               (unsigned)elements->stop_requested, (unsigned)elements->ring_timeouts);
+               (unsigned)elements->stop_requested, (unsigned)elements->turn_count,
+               (unsigned)elements->last_turn_side, (unsigned)TRACK_RING_TURN_MS,
+               (unsigned)elements->last_jump_type, (unsigned)elements->last_jump_side,
+               (unsigned)elements->zebra_blocked, (unsigned)elements->zebra_transitions,
+               (unsigned)elements->exit_votes, (unsigned)elements->exit_armed,
+               (unsigned)elements->exit_corner_row, (unsigned)elements->exit_guide_valid,
+               (unsigned)elements->exit_guide_mid, (unsigned)elements->ring_timeouts,
+               (unsigned)elements->exit_opening, (unsigned)elements->exit_path_valid,
+               (int)elements->exit_block_reason, (unsigned long)elements->ring_travel_counts,
+               (double)elements->speed_counts_10ms, (unsigned)elements->entry_source,
+               (unsigned)elements->entry_geometry_frames, (unsigned)elements->entry_geometry_side,
+               (unsigned)elements->entry_geometry_x, (unsigned)elements->entry_geometry_y,
+               (int)elements->entry_geometry_reason);
         return;
     }
     if (!strcmp(name, "stop"))

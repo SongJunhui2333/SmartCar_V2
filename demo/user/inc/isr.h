@@ -23,8 +23,8 @@
 #define _isr_h
 
 // ±àÂëÆ÷¶ÁÊı
-extern int16 encoder_data_1;
-extern int16 encoder_data_2;
+extern volatile int16 encoder_data_1;
+extern volatile int16 encoder_data_2;
 extern int16 encoder_data_3;
 extern int16 encoder_data_4;
 

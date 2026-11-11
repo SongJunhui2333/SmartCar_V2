@@ -184,8 +184,14 @@ static void unpaired_real_a_35(int mirror)
         TrackElements_Process(image, H, W, left, mid, right,
                               n ? TRACK_STARTUP_US + n * 20000u : 0, 1);
     }
+#if TRACK_RING_REQUIRE_AV
     CHECK(TrackElements_Status()->ring_state == TRACK_RING_APPROACH);
+    CHECK(TrackElements_Status()->turn_count == 0); /* A only starts a non-steering check phase. */
     CHECK(TrackElements_Status()->ring_side == (mirror ? TRACK_SIDE_RIGHT : TRACK_SIDE_LEFT));
+#else
+    CHECK(TrackElements_Status()->ring_state == TRACK_RING_NORMAL);
+    CHECK(!TrackElements_Status()->turn_count && !TrackElements_Status()->last_jump_type);
+#endif
 }
 
 static void valid_ring_jump(int mirror)
@@ -224,6 +230,54 @@ static void missing_edge_is_not_a_jump(int mirror)
     }
 }
 
+static void excluded_top_background(int mirror)
+{
+    unsigned y, n, top = IMG_TRACK_FIRST_ROW(H);
+    uint8_t expected_left[H], expected_mid[H], expected_right[H];
+    CHECK(top == 24); /* User's upper one fifth of the 120-row camera image. */
+    clear_scene();
+    for (y = 0; y < H; ++y) lane(y, W, 60, 140, mirror);
+    extract(H, W);
+    memcpy(expected_left, left, H);
+    memcpy(expected_mid, mid, H);
+    memcpy(expected_right, right, H);
+    for (n = 0; n < 4; ++n)
+    {
+        clear_scene();
+        for (y = 0; y < H; ++y)
+            lane(y, W, y < top ? (y & 1 ? 100 : 5) : 60,
+                 y < top ? (y & 1 ? 180 : 45) : 140, mirror);
+        extract(H, W);
+        /* No valid boundaries in scenery; remaining road and history unchanged. */
+        for (y = 0; y < top; ++y) CHECK(left[y] == 0 && right[y] == W - 1);
+        CHECK(!memcmp(left, expected_left, H));
+        CHECK(!memcmp(mid, expected_mid, H));
+        CHECK(!memcmp(right, expected_right, H));
+    }
+    CHECK(left[top] == (mirror ? W - 1 - 140 : 60));
+    CHECK(right[top] == (mirror ? W - 1 - 60 : 140));
+}
+
+static void background_does_not_set_threshold(void)
+{
+    unsigned x, y, top = IMG_TRACK_FIRST_ROW(H);
+    uint32_t road_hist[256], full_hist[256];
+    unsigned char road_threshold;
+    clear_scene();
+    for (y = 0; y < H; ++y)
+        for (x = 0; x < W; ++x)
+            image[y * W + x] = y < top ? 255 : (x > 60 && x < 140 ? 120 : 40);
+    get_hist_gram(image + top * W, H - top, W, road_hist);
+    get_hist_gram(image, H, W, full_hist);
+    road_threshold = get_threshold_otsu(road_hist);
+    CHECK(road_threshold == 79);
+    CHECK(road_threshold != get_threshold_otsu(full_hist));
+    memset(image, 0, top * W); /* Change only the excluded scenery. */
+    get_hist_gram(image + top * W, H - top, W, full_hist);
+    CHECK(!memcmp(road_hist, full_hist, sizeof(road_hist)));
+    CHECK(road_threshold == get_threshold_otsu(full_hist));
+}
+
 static uint32_t rng = 0x45444745u;
 static uint32_t random_value(void)
 {
@@ -260,6 +314,7 @@ int main(void)
     int mirror;
     for (mirror = 0; mirror <= 1; ++mirror)
     {
+        excluded_top_background(mirror);
         resume_after_gap(mirror);
         wide_seed_relocation(mirror);
         white_bottom_and_white_frame(mirror);
@@ -271,7 +326,8 @@ int main(void)
         valid_ring_jump(mirror);
         missing_edge_is_not_a_jump(mirror);
     }
+    background_does_not_set_threshold();
     bounds_and_extremes();
-    printf("PASS: continuous scanning, white-band/frame direction retention, one-edge width recovery, mirrored 35px A events, clipped bends, seed relocation, disconnected scenery, bounds; %u guarded extractions.\n", checks);
+    printf("PASS: excluded top scenery and road-only Otsu, continuous scanning, white-band/frame direction retention, one-edge width recovery, mirrored 35px A events, clipped bends, seed relocation, disconnected scenery, bounds; %u guarded extractions.\n", checks);
     return 0;
 }

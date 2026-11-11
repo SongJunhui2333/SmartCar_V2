@@ -131,7 +131,8 @@ void auxiliary_process(uint8_t* _src_pixel_mat, uint8_t _src_rows, uint8_t _src_
     int16_t lane_width = use_history ? history_width[_src_rows - 1] : 0;
     int16_t previous_left = 0, previous_right = _src_cols - 1;
 
-    for (int y = _src_rows - 1; y >= 0; --y)
+    const int top_row = IMG_TRACK_FIRST_ROW(_src_rows);
+    for (int y = _src_rows - 1; y >= top_row; --y)
     {
         const uint8_t *row = _src_pixel_mat + y * _src_cols;
         if (!have_previous && use_history)
@@ -211,6 +212,13 @@ void auxiliary_process(uint8_t* _src_pixel_mat, uint8_t _src_rows, uint8_t _src_
             previous_right = right;
             have_previous = frame_observed = 1;
         }
+    }
+    // 背景区明确标为丢线，不读取其像素，也不将背景写入寻线历史。
+    for (int y = 0; y < top_row; ++y)
+    {
+        _left_line[y] = 0;
+        _right_line[y] = _src_cols - 1;
+        _mid_line[y] = (uint8_t)mid_point;
     }
     history_rows = _src_rows;
     history_cols = _src_cols;
