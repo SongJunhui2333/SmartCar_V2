@@ -33,12 +33,16 @@
  * 2022-09-21        SeekFree            first version
  ********************************************************************************************************************/
 
+// #include "camera_stream.h"
 #include "isr.h"
 #include "main.h"
 #include "zf_common_headfile.h"
 
 volatile int16 encoder_data_1 = 0;
 volatile int16 encoder_data_2 = 0;
+volatile uint8 motors_stopped = 0;
+static volatile uint8 stopped_samples = 0;
+#define MOTOR_STOP_CONFIRM_SAMPLES 5u
 int16 encoder_data_3 = 0;
 int16 encoder_data_4 = 0;
 
@@ -47,6 +51,33 @@ int16 encoder_data_4 = 0;
 static float speed_filtered_l = 0.0f;
 static float speed_filtered_r = 0.0f;
 static uint8 speed_filter_initialized = 0;
+
+static volatile uint8 reverse_stop_active;
+static volatile uint32 reverse_stop_started_us, reverse_stop_duration_us;
+
+/* Main-loop caller masks interrupts; duration=0 cancels a pending reverse stop. */
+void Motor_SetReverseStop(uint32 duration_ms)
+{
+    uint8 active = duration_ms > 0 && MOTOR_ZEBRA_REVERSE_DUTY > 0;
+    if (reverse_stop_active || active)
+    {
+        stopped_samples = 0;
+        motors_stopped = 0;
+    }
+    pwm_set_duty(MOTOR1_PWM, 0);
+    pwm_set_duty(MOTOR2_PWM, 0);
+    gpio_set_level(MOTOR1_DIR, active ? !MOTOR1_FORWARD_DIR_LEVEL : MOTOR1_FORWARD_DIR_LEVEL);
+    gpio_set_level(MOTOR2_DIR, active ? !MOTOR2_FORWARD_DIR_LEVEL : MOTOR2_FORWARD_DIR_LEVEL);
+    if (active)
+    {
+        pwm_set_duty(MOTOR1_PWM, MOTOR_ZEBRA_REVERSE_DUTY);
+        pwm_set_duty(MOTOR2_PWM, MOTOR_ZEBRA_REVERSE_DUTY);
+    }
+    speed_pwm = active ? MOTOR_ZEBRA_REVERSE_DUTY : 0.0f;
+    reverse_stop_duration_us = duration_ms * 1000u;
+    reverse_stop_started_us = timer_get(GPT_TIM_1);
+    reverse_stop_active = active;
+}
 
 void CSI_IRQHandler(void)
 {
@@ -68,6 +99,20 @@ void PIT_IRQHandler(void)
         encoder_data_2 = -encoder_get_count(ENCODER_2);
         encoder_clear_count(ENCODER_2);
 
+        /* The timer runs in PIT even when no camera frame arrives. */
+        if (reverse_stop_active &&
+            (speed_target != 0.0f ||
+             (uint32)(timer_get(GPT_TIM_1) - reverse_stop_started_us) >= reverse_stop_duration_us))
+            Motor_SetReverseStop(0);
+
+        /* Five zero-motion samples at 10 ms confirm parked-only servo control. */
+        if (speed_target == 0.0f && !reverse_stop_active && encoder_data_1 == 0 && encoder_data_2 == 0)
+        {
+            if (stopped_samples < MOTOR_STOP_CONFIRM_SAMPLES) ++stopped_samples;
+        }
+        else stopped_samples = 0;
+        motors_stopped = stopped_samples >= MOTOR_STOP_CONFIRM_SAMPLES;
+
         // 首次采样直接初始化，随后每 10 ms 独立更新左右轮滤波状态。
         if (!speed_filter_initialized)
         {
@@ -81,21 +126,28 @@ void PIT_IRQHandler(void)
             speed_filtered_r += SPEED_FILTER_ALPHA * ((float)encoder_data_2 - speed_filtered_r);
         }
 
-        // 使用滤波速度作为 PID 反馈，原始编码器计数保持不变。
-        speed_real = speed_filtered_l;
-        // PID更新
-        // 目标为零时输出归零，不继续积累积分；不表示主动制动。
-        speed_pwm = speed_target > 0.0f ? PidLocCtrl(&speed_pid_l, speed_target - speed_real, 0.01f) : 0.0f;
-        // 只考虑一个方向转动
-        pwm_set_duty(MOTOR1_PWM, MAX(speed_pwm, 0));
-        gpio_set_level(MOTOR1_DIR, MOTOR1_FORWARD_DIR_LEVEL);
-        // 右轮使用独立的滤波速度。
-        speed_real = speed_filtered_r;
-        // PID更新
-        speed_pwm = speed_target > 0.0f ? PidLocCtrl(&speed_pid_r, speed_target - speed_real, 0.01f) : 0.0f;
-        // 只考虑一个方向转动
-        pwm_set_duty(MOTOR2_PWM, MAX(speed_pwm, 0));
-        gpio_set_level(MOTOR2_DIR, MOTOR2_FORWARD_DIR_LEVEL);
+        if (!reverse_stop_active)
+        {
+            // 使用滤波速度作为 PID 反馈，原始编码器计数保持不变。
+            speed_real = speed_filtered_l;
+            // PID更新
+            // 目标为零时输出归零，不继续积累积分。
+            speed_pwm = speed_target > 0.0f ? PidLocCtrl(&speed_pid_l, speed_target - speed_real, 0.01f) : 0.0f;
+            // 只考虑一个方向转动
+            pwm_set_duty(MOTOR1_PWM, MAX(speed_pwm, 0));
+            gpio_set_level(MOTOR1_DIR, MOTOR1_FORWARD_DIR_LEVEL);
+            // 右轮使用独立的滤波速度。
+            speed_real = speed_filtered_r;
+            // PID更新
+            speed_pwm = speed_target > 0.0f ? PidLocCtrl(&speed_pid_r, speed_target - speed_real, 0.01f) : 0.0f;
+            // 只考虑一个方向转动
+            pwm_set_duty(MOTOR2_PWM, MAX(speed_pwm, 0));
+            gpio_set_level(MOTOR2_DIR, MOTOR2_FORWARD_DIR_LEVEL);
+        }
+        else
+        {
+            speed_real = speed_filtered_r;
+        }
 
         pit_flag_clear(PIT_CH0);
     }
@@ -120,6 +172,7 @@ void PIT_IRQHandler(void)
 
 void LPUART1_IRQHandler(void)
 {
+    // CameraStream_TxIRQ();
     if (kLPUART_RxDataRegFullFlag & LPUART_GetStatusFlags(LPUART1))
     {
         // 接收中断

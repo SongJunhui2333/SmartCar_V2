@@ -121,7 +121,7 @@ static void frame(int kind, int mirror, uint32_t delta, int running)
             image[y * W + x] = x > left[y] && x < right[y] ? 255 : 0;
     }
     if (kind == ZEBRA || kind == ONE_ROW_ZEBRA)
-        for (y = 97; y <= 103; y += 3)
+        for (y = 97; y <= 103; ++y)
             if (kind == ZEBRA || y == 100)
                 for (x = 0; x < W; ++x) image[y * W + x] = (x / 6) % 2 ? 255 : 0;
     if (kind == OUTSIDE_STRIPES)
@@ -252,7 +252,8 @@ static void zebra_counting(void)
     assert(TrackElements_Status()->zebra_blocked == 0);
     assert(TrackElements_Status()->zebra_count == 0);
     for (i = 0; i < TRACK_ZEBRA_CONFIRM_FRAMES; ++i) frame(ZEBRA, 0, 20000, 1);
-    assert(TrackElements_Status()->zebra_count == 1 && !TrackElements_Status()->stop_requested);
+    assert(TrackElements_Status()->zebra_count == 1);
+    assert(TrackElements_Status()->stop_requested == (TRACK_ZEBRA_STOP_COUNT == 1));
     for (i = 0; i < 40; ++i) frame(ZEBRA, 0, 20000, 1);
     frame(NORMAL, 0, 20000, 1); /* one missing frame is still the same stripe zone */
     for (i = 0; i < 4; ++i) frame(ZEBRA, 0, 20000, 1);
@@ -284,7 +285,8 @@ static void ring_after_first_zebra(int mirror)
     assert(TrackElements_Status()->zebra_count == 1);
     assert(TrackElements_Status()->zebra_present == 1);
     assert(TrackElements_Status()->zebra_blocked == 1);
-    assert(!TrackElements_Status()->stop_requested); /* Current STOP_COUNT=0. */
+    assert(TrackElements_Status()->stop_requested == (TRACK_ZEBRA_STOP_COUNT == 1));
+    if (TRACK_ZEBRA_STOP_COUNT == 1) return; /* First-count parking ends this lap. */
     for (i = 1; i < TRACK_ZEBRA_CLEAR_FRAMES; ++i)
     {
         frame(V_JUMP, mirror, 20000, 1);
@@ -417,7 +419,9 @@ static void direct_v_regression(void)
         frame(V_JUMP,mirror,20000,1);
         assert(!TrackElements_Status()->turn_count); /* Third clear frame is the first unblocked V. */
         frame(V_JUMP,mirror,20000,1);
-        assert(TrackElements_Status()->ring_state==TRACK_RING_ENTER); /* B clear + two V frames. */
+        /* A latched parking request prevents a later V from entering a ring. */
+        assert(TrackElements_Status()->ring_state ==
+               (TRACK_ZEBRA_STOP_COUNT == 1 ? TRACK_RING_NORMAL : TRACK_RING_ENTER));
         begin(0);
         for(i=0;i<12;++i)frame(CURVE,mirror,i?20000:TRACK_STARTUP_US+1u,1);
         assert(!TrackElements_Status()->turn_count); /* Smooth bends still cannot make a V. */

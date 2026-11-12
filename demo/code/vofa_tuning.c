@@ -1,5 +1,7 @@
 #include "vofa_tuning.h"
 #include "pid.h"
+#include "main.h"
+#include "isr.h"
 #include "track_elements.h"
 #include <stdlib.h>
 
@@ -28,6 +30,8 @@ static uint32 last_send_us;
 static char command_line[VOFA_LINE_SIZE];
 static uint32 command_length;
 static uint8 discard_line;
+static uint8 manual_servo_enabled, manual_servo_update;
+static float manual_servo_angle;
 
 void Vofa_Tuning_Init(void)
 {
@@ -40,6 +44,21 @@ void Vofa_Tuning_Init(void)
     last_send_us = timer_get(GPT_TIM_1);
     command_length = 0;
     discard_line = 0;
+    manual_servo_enabled = manual_servo_update = 0;
+    manual_servo_angle = (SERVO_MOTOR_L_MAX + SERVO_MOTOR_R_MAX) / 2.0f;
+}
+
+/* Main-loop consumers: command updates work even when no image frame arrives. */
+int Vofa_Tuning_TakeServoUpdate(void)
+{
+    int update = manual_servo_update;
+    manual_servo_update = 0;
+    return update;
+}
+
+float Vofa_Tuning_StoppedServoAngle(float center)
+{
+    return manual_servo_enabled && speed_target == 0.0f && motors_stopped ? manual_servo_angle : center;
 }
 
 /* Called immediately before Servo_Pid_Ctrl on the next processed image. */
@@ -84,7 +103,7 @@ static char *skip_spaces(char *text)
 }
 
 /* Update both motors' common target atomically; never change the tuned gains. */
-static void set_motor_target(float target)
+static void set_motor_target(float target, uint32 reverse_ms)
 {
     uint8 restart = target > 0.0f && speed_target == 0.0f;
     uint32 state = interrupt_global_disable();
@@ -95,7 +114,17 @@ static void set_motor_target(float target)
         Pid_Param_Init(&speed_pid_r, speed_pid_r.kp, speed_pid_r.ki, speed_pid_r.kd,
                        speed_pid_r.imax, speed_pid_r.outmax);
     }
+    if (target > 0.0f)
+    {
+        manual_servo_update = manual_servo_enabled;
+        if (manual_servo_enabled) Servo_Pid_Init(servo_pid.outmax);
+        manual_servo_enabled = 0;
+        motors_stopped = 0;
+    }
+    else manual_servo_update = 1;
     speed_target = target;
+    if (target == 0.0f || restart)
+        Motor_SetReverseStop(target == 0.0f ? reverse_ms : 0);
     interrupt_global_enable(state);
     /* Reset on an explicit restart even if no camera frame observed target=0. */
     if (restart) TrackElements_Init();
@@ -103,8 +132,20 @@ static void set_motor_target(float target)
 
 void Vofa_Tuning_StopMotors(void)
 {
-    set_motor_target(0.0f);
-    /* The next 10 ms motor tick writes zero PWM. This is not active braking. */
+    set_motor_target(0.0f, 0);
+    /* Both PWM outputs have been cleared before the acknowledgement. */
+    printf("# STOP\n");
+}
+
+/* Autonomous element stop: apply the configured pulse only for zebra finish. */
+void Vofa_Tuning_StopForTrack(void)
+{
+    const track_elements_status_t *elements = TrackElements_Status();
+    uint32 reverse_ms = 0;
+    if (!elements->stop_requested || speed_target <= 0.0f) return;
+    if (TRACK_ZEBRA_STOP_COUNT > 0 && elements->zebra_count >= TRACK_ZEBRA_STOP_COUNT)
+        reverse_ms = MOTOR_ZEBRA_REVERSE_MS;
+    set_motor_target(0.0f, reverse_ms);
     printf("# STOP\n");
 }
 
@@ -116,6 +157,7 @@ static void process_command(char *line)
     char *value_text;
     char *number_end;
     float value;
+    uint32 value_bits;
 
     while (end > name && (end[-1] == ' ' || end[-1] == '\t'))
     {
@@ -123,6 +165,14 @@ static void process_command(char *line)
     }
     if (!*name)
     {
+        return;
+    }
+    if (!strcmp(name, "servo?"))
+    {
+        if (manual_servo_enabled && speed_target == 0.0f && motors_stopped)
+            printf("# SERVO_MANUAL angle=%.2f\n", manual_servo_angle);
+        else
+            printf("# SERVO_AUTO\n");
         return;
     }
     if (!strcmp(name, "get"))
@@ -167,12 +217,42 @@ static void process_command(char *line)
     {
         *--end = '\0';
     }
+    if (!strcmp(name, "servo") && !strcmp(value_text, "auto"))
+    {
+        if (manual_servo_enabled) Servo_Pid_Init(servo_pid.outmax);
+        manual_servo_enabled = 0;
+        manual_servo_update = speed_target == 0.0f;
+        printf("# SERVO_AUTO\n");
+        return;
+    }
     value = strtof(value_text, &number_end);
-    /* The range comparison also rejects NaN and infinity. */
+    /* Reject non-finite IEEE-754 input even with finite-math compiler options. */
+    memcpy(&value_bits, &value, sizeof(value_bits));
+    if ((value_bits & 0x7f800000u) == 0x7f800000u) goto invalid;
     if (number_end == value_text || *skip_spaces(number_end) ||
         !(value >= 0.0f && value <= VOFA_GAIN_MAX))
     {
         goto invalid;
+    }
+    if (!strcmp(name, "servo"))
+    {
+        if (!(speed_target == 0.0f && motors_stopped))
+        {
+            printf("# ERR wait until motors stop\n");
+            return;
+        }
+        if (!(value >= MIN(SERVO_MOTOR_L_MAX, SERVO_MOTOR_R_MAX) &&
+              value <= MAX(SERVO_MOTOR_L_MAX, SERVO_MOTOR_R_MAX)))
+        {
+            printf("# ERR servo range %.1f..%.1f\n",
+                   (double)MIN(SERVO_MOTOR_L_MAX, SERVO_MOTOR_R_MAX),
+                   (double)MAX(SERVO_MOTOR_L_MAX, SERVO_MOTOR_R_MAX));
+            return;
+        }
+        manual_servo_angle = value;
+        manual_servo_enabled = manual_servo_update = 1;
+        printf("# SERVO_MANUAL angle=%.2f\n", manual_servo_angle);
+        return;
     }
     if (!strcmp(name, "target"))
     {
@@ -180,7 +260,7 @@ static void process_command(char *line)
         {
             goto invalid;
         }
-        set_motor_target(value);
+        set_motor_target(value, 0);
         printf("# TARGET_SET\n");
         return;
     }
@@ -218,6 +298,12 @@ void Vofa_Tuning_Poll(void)
     uint32 state;
     uint32 now_us;
 
+    if (manual_servo_enabled && !(speed_target == 0.0f && motors_stopped))
+    {
+        Servo_Pid_Init(servo_pid.outmax);
+        manual_servo_enabled = 0;
+        manual_servo_update = 1;
+    }
     /* Only RX FIFO access crosses the UART interrupt/main boundary. */
     state = interrupt_global_disable();
     length = debug_read_ring_buffer(received, sizeof(received));

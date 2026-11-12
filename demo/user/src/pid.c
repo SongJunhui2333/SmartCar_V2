@@ -11,7 +11,7 @@ pid_param_t speed_pid_r; // 电机PID
 
 // 舵机 PID 初始参数：Kp 为角度/像素，Ki 为角度/(像素*秒)，Kd 为角度*秒/像素。
 // 默认保留原有 0.5 倍比例强度，I/D 初始为零，后续独立标定。
-float servo_KP = 0.32f, servo_KI = 0.0f, servo_KD = 0.02f;
+float servo_KP = 0.32f, servo_KI = 0.015f, servo_KD = 0.025f;
 pid_param_t servo_pid;
 static uint8 servo_pid_started = 0;
 
@@ -80,8 +80,7 @@ float Servo_Pid_Ctrl(float error, float dt)
         servo_pid.out_d = servo_pid.kd * (error - servo_pid.last_error) / dt;
         if (servo_pid.ki > 0.0f)
         {
-            next_i = constrain_float(servo_pid.out_i + servo_pid.ki * error * dt,
-                                     -integral_limit, integral_limit);
+            next_i = constrain_float(servo_pid.out_i + servo_pid.ki * error * dt, -integral_limit, integral_limit);
         }
         else
         {
@@ -97,8 +96,8 @@ float Servo_Pid_Ctrl(float error, float dt)
         }
     }
     servo_pid.last_error = error;
-    servo_pid.out = constrain_float(servo_pid.out_p + servo_pid.out_i + servo_pid.out_d,
-                                    -servo_pid.outmax, servo_pid.outmax);
+    servo_pid.out =
+        constrain_float(servo_pid.out_p + servo_pid.out_i + servo_pid.out_d, -servo_pid.outmax, servo_pid.outmax);
     return servo_pid.out;
 }
 
@@ -144,8 +143,7 @@ float PidLocCtrl(pid_param_t *pid, float error, float t)
 
     // 本工程电机仅前进，实际输出范围 0～outmax；饱和时停止同向积分。
     candidate_out = pid->out_p + next_i + pid->out_d;
-    if (!((candidate_out > pid->outmax && error > 0.0f) ||
-          (candidate_out < 0.0f && error < 0.0f)))
+    if (!((candidate_out > pid->outmax && error > 0.0f) || (candidate_out < 0.0f && error < 0.0f)))
     {
         pid->integrator = next_integrator;
         pid->out_i = next_i;

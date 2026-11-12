@@ -28,19 +28,30 @@
 // 右电机前进需要的DIR脚的电平 (GPIO_HIGH or GPIO_LOW) 请自行测试
 #define MOTOR2_FORWARD_DIR_LEVEL (GPIO_LOW)
 
+// 斑马线停车时先定时反转，再将两轮 PWM 清零。时间单位为毫秒，0 表示直接停止。
+#define MOTOR_ZEBRA_REVERSE_MS (100u)
+#define MOTOR_ZEBRA_REVERSE_DUTY (3000u) // PWM_DUTY_MAX=10000，1000 为 10%
+
+// Keep the duration within half of the 32-bit microsecond timer range.
+#if MOTOR_ZEBRA_REVERSE_MS < 0 || MOTOR_ZEBRA_REVERSE_MS > 2147483u || MOTOR_ZEBRA_REVERSE_DUTY < 0 ||                 \
+    MOTOR_ZEBRA_REVERSE_DUTY > 5000u
+#error "Invalid zebra reverse-stop configuration"
+#endif
+
 // 舵机参数设置
 #define SERVO_MOTOR_PWM (PWM4_MODULE2_CHA_C30) // 定义主板上舵机对应引脚
 #define SERVO_MOTOR_FREQ (50)                  // 定义主板上舵机频率  请务必注意范围 50-300
-#define SERVO_MOTOR_L_MAX (105)                // 定义主板上舵机活动范围(左打方向的极限值) 角度 自行标定
-#define SERVO_MOTOR_R_MAX (81)                 // 定义主板上舵机活动范围(右打方向的极限值) 角度 自行标定
+#define SERVO_MOTOR_L_MAX (107)                // 定义主板上舵机活动范围(左打方向的极限值) 角度 自行标定
+#define SERVO_MOTOR_R_MAX (79)                 // 定义主板上舵机活动范围(右打方向的极限值) 角度 自行标定
 #define SERVO_DIR (SERVO_MOTOR_L_MAX > SERVO_MOTOR_R_MAX ? -1.f : 1.f) // 根据左右duty的大小自动决定舵机方向
 
 // 转向前瞻区域：行号从 0 开始，向图像上方前移可增加前瞻。
 // 起始行包含、结束行不包含；保留当前已设置的参考行范围。
-#define SERVO_PREVIEW_START_ROW (MT9V03X_H / 2+30)
-#define SERVO_PREVIEW_END_ROW   (MT9V03X_H )
+#define SERVO_PREVIEW_START_ROW (MT9V03X_H / 2 + 30)
+#define SERVO_PREVIEW_END_ROW (MT9V03X_H)
 
-#if (SERVO_PREVIEW_START_ROW < 0 || SERVO_PREVIEW_END_ROW > MT9V03X_H || SERVO_PREVIEW_START_ROW >= SERVO_PREVIEW_END_ROW)
+#if (SERVO_PREVIEW_START_ROW < 0 || SERVO_PREVIEW_END_ROW > MT9V03X_H ||                                               \
+     SERVO_PREVIEW_START_ROW >= SERVO_PREVIEW_END_ROW)
 #error "Invalid servo preview row range"
 #endif
 

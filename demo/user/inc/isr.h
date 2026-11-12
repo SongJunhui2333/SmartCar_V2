@@ -25,6 +25,10 @@
 // ±àÂëÆ÷¶ÁÊı
 extern volatile int16 encoder_data_1;
 extern volatile int16 encoder_data_2;
+/* Set by PIT after five stationary samples with target speed zero. */
+extern volatile uint8 motors_stopped;
+/* Caller holds the interrupt mask or executes in PIT; zero duration cancels. */
+void Motor_SetReverseStop(uint32 duration_ms);
 extern int16 encoder_data_3;
 extern int16 encoder_data_4;
 

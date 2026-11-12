@@ -14,7 +14,8 @@ def main():
     demo = Path(__file__).resolve().parents[2]
     code = args.staged_dir or demo / 'code'
     source = (code / 'main.c' if args.staged_dir else demo / 'user/src/main.c').read_text(encoding='utf-8')
-    start = source.index('static const char *steering_mode')
+    manual_enabled = bool(re.search(r'^\s*command_angle = Vofa_Tuning_StoppedServoAngle', source, re.M))
+    start = source.index('static track_ring_state_t steering_previous_state')
     helper = source[start:source.index('\nint main(void)', start)]
     board = (demo / 'user/inc/main.h').read_text(encoding='utf-8')
     definitions = '\n'.join(re.search(r'^#define ' + name + r'\b.*$', board, re.M).group(0) for name in (
@@ -45,6 +46,15 @@ static volatile float speed_target;
 static float servo_motor_duty_middle;
 static uint32_t clock_us,last_duty;
 static unsigned writes;
+static struct { float outmax; } servo_pid;
+static unsigned pid_resets;
+static void Servo_Pid_Init(float limit) { servo_pid.outmax=limit; ++pid_resets; }
+#if VOFA_MANUAL_ENABLE
+static unsigned manual_active;
+static float manual_angle;
+static float Vofa_Tuning_StoppedServoAngle(float center)
+{ return manual_active && speed_target==0 ? manual_angle : center; }
+#endif
 const track_elements_status_t *TrackElements_Status(void) {return &status;}
 static uint32_t timer_get(unsigned timer)
 {uint32_t before=clock_us;CHECK(timer==GPT_TIM_1);clock_us+=100;return before;}
@@ -74,8 +84,8 @@ static void setup(unsigned side,uint32_t start)
     speed_target=40;clock_us=start;writes=0;
     steering_previous_state=TRACK_RING_NORMAL;
     steering_blend_active=steering_initialized=steering_turn_count=0;
-    steering_mode="MODE:FOLLOW";
 }
+#if !TRACK_RING_PHOTO_ENABLE
 static void lifecycle(unsigned side,uint32_t guide_start)
 {
     float endpoint=side==TRACK_SIDE_LEFT?SERVO_MOTOR_L_MAX:SERVO_MOTOR_R_MAX;
@@ -86,48 +96,88 @@ static void lifecycle(unsigned side,uint32_t guide_start)
     for(i=0;i<100;++i)
     {
         clock_us+=20000u;near_angle(command(target),turn);
-        CHECK(!strcmp(steering_mode,"MODE:CIRCLE"));
     } /* More than 1200 ms never releases circle without the element state. */
     status.ring_state=TRACK_RING_EXIT;
     for(i=0;i<20;++i)
     {
         clock_us+=20000u;near_angle(command(target),turn);
-        CHECK(!strcmp(steering_mode,"MODE:EXIT  "));
     }
     status.ring_state=TRACK_RING_GUIDE;clock_us=guide_start;
-    near_angle(command(target),turn);CHECK(!strcmp(steering_mode,"MODE:GUIDE "));
+    near_angle(command(target),turn);
     clock_us=guide_start+TRACK_RING_BLEND_MS*500u;
     near_angle(command(target),turn+(target-turn)/2.0f);
     target=servo_motor_duty_middle-(turn-servo_motor_duty_middle)/3.0f;
     clock_us=guide_start+TRACK_RING_BLEND_MS*1000u;
-    near_angle(command(target),target);CHECK(!strcmp(steering_mode,"MODE:GUIDE "));
+    near_angle(command(target),target);
     status.ring_state=TRACK_RING_NORMAL;
     near_angle(command(servo_motor_duty_middle),servo_motor_duty_middle);
-    CHECK(!strcmp(steering_mode,"MODE:FOLLOW"));
 }
+#else
+static void pulse_lifecycle(unsigned side,uint32_t start)
+{
+    float endpoint=side==TRACK_SIDE_LEFT?SERVO_MOTOR_L_MAX:SERVO_MOTOR_R_MAX;
+    float turn=servo_motor_duty_middle+(endpoint-servo_motor_duty_middle)*TRACK_RING_TURN_PERCENT/100.0f;
+    float target=servo_motor_duty_middle-(turn-servo_motor_duty_middle)/3.0f;
+    setup(side,start);
+    status.ring_state=TRACK_RING_APPROACH;
+    near_angle(command(target),target);
+    status.ring_state=TRACK_RING_ENTER;
+    near_angle(command(servo_motor_duty_middle),turn);
+    clock_us+=TRACK_RING_PHOTO_ENTRY_TURN_MS*1000u;
+    status.ring_state=TRACK_RING_INSIDE;
+    unsigned before=writes, resets=pid_resets;
+    resume_steering_after_tick(TRACK_RING_ENTER);
+    CHECK(writes==before+1 && pid_resets==resets+1);
+    CHECK(last_duty==(uint32_t)SERVO_MOTOR_DUTY(target));
+    near_angle(command(target),target);
+    target=servo_motor_duty_middle+(turn-servo_motor_duty_middle)/4.0f;
+    clock_us+=TRACK_RING_TIMEOUT_MS*1000u;
+    near_angle(command(target),target);
+    status.ring_state=TRACK_RING_EXIT;
+    near_angle(command(servo_motor_duty_middle),turn);
+    clock_us+=TRACK_RING_PHOTO_EXIT_TURN_MS*1000u;
+    status.ring_state=TRACK_RING_NORMAL;
+    before=writes;
+    resume_steering_after_tick(TRACK_RING_EXIT);
+    CHECK(writes==before+1);
+    CHECK(last_duty==(uint32_t)SERVO_MOTOR_DUTY(target));
+    near_angle(command(target),target);
+}
+#endif
 int main(void)
 {
     servo_motor_duty_middle=(SERVO_MOTOR_L_MAX+SERVO_MOTOR_R_MAX)/2.0f;
+    resume_steering_after_tick(TRACK_RING_NORMAL);
+#if TRACK_RING_PHOTO_ENABLE
+    pulse_lifecycle(TRACK_SIDE_LEFT,0);pulse_lifecycle(TRACK_SIDE_RIGHT,0);
+    pulse_lifecycle(TRACK_SIDE_LEFT,0xffff0000u);pulse_lifecycle(TRACK_SIDE_RIGHT,0xffff0000u);
+#else
     lifecycle(TRACK_SIDE_LEFT,3000000u);lifecycle(TRACK_SIDE_RIGHT,3000000u);
     lifecycle(TRACK_SIDE_LEFT,0xffff0000u);lifecycle(TRACK_SIDE_RIGHT,0xffff0000u);
+#endif
     setup(TRACK_SIDE_LEFT,0);command(servo_motor_duty_middle);speed_target=0;
     near_angle(command(servo_motor_duty_middle-4),servo_motor_duty_middle);
-    CHECK(!strcmp(steering_mode,"MODE:STOP  "));
     speed_target=40;status.ring_state=TRACK_RING_NORMAL;status.turn_count=0;
     near_angle(command(servo_motor_duty_middle-4),servo_motor_duty_middle-4);
     setup(TRACK_SIDE_RIGHT,0);command(servo_motor_duty_middle);status.stop_requested=1;
     near_angle(command(servo_motor_duty_middle),servo_motor_duty_middle);
-    CHECK(!strcmp(steering_mode,"MODE:STOP  "));
     setup(TRACK_SIDE_LEFT,0);status.ring_state=TRACK_RING_APPROACH;
     near_angle(command(servo_motor_duty_middle-4),servo_motor_duty_middle-4);
-    CHECK(!strcmp(steering_mode,"MODE:CHECK "));
     setup(TRACK_SIDE_LEFT,0);command(servo_motor_duty_middle);
     status.ring_state=TRACK_RING_NORMAL;status.zebra_blocked=1;
     near_angle(command(servo_motor_duty_middle-4),servo_motor_duty_middle-4);
     setup(TRACK_SIDE_LEFT,0);status.ring_state=TRACK_RING_NORMAL;
     near_angle(command(servo_motor_duty_middle+100),MAX(SERVO_MOTOR_L_MAX,SERVO_MOTOR_R_MAX));
     near_angle(command(servo_motor_duty_middle-100),MIN(SERVO_MOTOR_L_MAX,SERVO_MOTOR_R_MAX));
-    printf("PASS: actual nonblocking steering, sustained CIRCLE/EXIT, live GUIDE blend, FOLLOW/STOP, restart, rollover, bounds, endpoints %s.\n",REVERSE_ENDPOINTS?"reversed":"normal");
+#if VOFA_MANUAL_ENABLE
+    speed_target=0;manual_active=1;manual_angle=MIN(SERVO_MOTOR_L_MAX,SERVO_MOTOR_R_MAX);
+    near_angle(command(servo_motor_duty_middle+4),manual_angle);
+    manual_angle=MAX(SERVO_MOTOR_L_MAX,SERVO_MOTOR_R_MAX);
+    near_angle(command(servo_motor_duty_middle-4),manual_angle);
+#endif
+    speed_target=40;status.ring_state=TRACK_RING_NORMAL;
+    near_angle(command(servo_motor_duty_middle-4),servo_motor_duty_middle-4);
+    printf("PASS: actual steering, photo mode=%u, timed-pulse release without frames, INSIDE/FOLLOW/STOP, legacy blend, rollover, bounds, endpoints %s.\n",TRACK_RING_PHOTO_ENABLE,REVERSE_ENDPOINTS?"reversed":"normal");
     return 0;
 }
 '''
@@ -135,11 +185,14 @@ int main(void)
         temporary = Path(temporary)
         cfile = temporary / 'test.c'
         cfile.write_text(harness, encoding='utf-8')
-        for reverse in (0, 1):
-            exe = temporary / f'steering_{reverse}.exe'
-            subprocess.run([args.compiler, '-std=c99', '-Wall', '-Werror', f'-DREVERSE_ENDPOINTS={reverse}',
-                            f'-I{code}', str(cfile), '-o', str(exe)], check=True)
-            subprocess.run([str(exe)], check=True)
+        for photo in (0, 1):
+            for reverse in (0, 1):
+                exe = temporary / f'steering_{photo}_{reverse}.exe'
+                subprocess.run([args.compiler, '-std=c99', '-Wall', '-Werror',
+                                f'-DTRACK_RING_PHOTO_ENABLE={photo}', f'-DREVERSE_ENDPOINTS={reverse}',
+                                f'-DVOFA_MANUAL_ENABLE={int(manual_enabled)}',
+                                f'-I{code}', str(cfile), '-o', str(exe)], check=True)
+                subprocess.run([str(exe)], check=True)
 
 
 if __name__ == '__main__':

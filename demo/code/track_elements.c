@@ -1,7 +1,7 @@
 /*
  * 改编自 SmartCar.zip/demo/code/imageProcess.c 和 zebra.c。
  * Copyright (c) 2025 huihui. MIT license: see track_elements.LICENSE.
- * 本版单侧 V 连续确认后直接入环（关闭 A 与几何入口）；主循环不等待，逐帧确认出口并锁定支路引导。
+ * 默认按实拍特征确认预告、短时入环打角、环内巡线和短时出环打角。
  * 图像与原始左右边线/中线全部只读，舵机 PWM 仅在 main.c 下发。
  */
 #include "track_elements.h"
@@ -31,6 +31,8 @@ static uint8_t motion_tick_ready;
 static uint8_t candidate_key, candidate_frames, stable_key;
 static uint8_t zebra_seen_frames, zebra_clear_frames;
 static uint32_t zebra_last_us;
+static uint8_t photo_preview_frames, photo_entry_frames;
+static jump_t photo_preview, photo_entry;
 
 static uint8_t increment(uint8_t value)
 {
@@ -56,6 +58,9 @@ static void reset_ring(void)
     memset(&entry_jump, 0, sizeof(entry_jump));
     memset(&approach_jump, 0, sizeof(approach_jump));
     memset(&candidate_jump, 0, sizeof(candidate_jump));
+    photo_preview_frames = photo_entry_frames = 0;
+    memset(&photo_preview, 0, sizeof(photo_preview));
+    memset(&photo_entry, 0, sizeof(photo_entry));
 }
 
 void TrackElements_Init(void)
@@ -78,7 +83,7 @@ const track_elements_status_t *TrackElements_Status(void)
     return &status;
 }
 
-/* 只有出口引导完成后才正常结束；冷却从这一时刻起算。 */
+/* 出环短时打角或旧模式出口引导完成后进入冷却。 */
 void TrackElements_FinishTurn(uint32_t now_us)
 {
     if (status.ring_state == TRACK_RING_NORMAL) return;
@@ -101,6 +106,8 @@ void TrackElements_Tick(uint32_t now_us, uint8_t running)
     uint32_t dt_us = motion_tick_ready ? (uint32_t)(now_us - motion_last_us) : 0;
     motion_last_us = now_us;
     motion_tick_ready = 1;
+    uint32_t approach_timeout_ms = TRACK_RING_PHOTO_ENABLE && status.entry_source == 3 ?
+        TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS : TRACK_RING_APPROACH_TIMEOUT_MS;
     if (!running)
     {
         was_running = 0;
@@ -108,12 +115,13 @@ void TrackElements_Tick(uint32_t now_us, uint8_t running)
         reset_ring();
     }
     else if (status.ring_state == TRACK_RING_APPROACH &&
-             (uint32_t)(now_us - approach_started_us) >= TRACK_RING_APPROACH_TIMEOUT_MS * 1000u)
+             (uint32_t)(now_us - approach_started_us) >= approach_timeout_ms * 1000u)
     {
         reset_ring();
         ring_armed = 0; // 持续 A 不重复候选，先恢复无特征才能再次确认。
     }
     else if (status.ring_state >= TRACK_RING_ENTER &&
+             !(TRACK_RING_PHOTO_ENABLE && status.entry_source == 3) &&
              (uint32_t)(now_us - ring_started_us) >= TRACK_RING_TIMEOUT_MS * 1000u)
     {
         status.ring_timeouts = increment(status.ring_timeouts);
@@ -124,6 +132,21 @@ void TrackElements_Tick(uint32_t now_us, uint8_t running)
     {
         ring_motion_units += (uint64_t)motion_half_speed * dt_us;
         status.ring_travel_counts = (uint32_t)(ring_motion_units / 20000u);
+        if (TRACK_RING_PHOTO_ENABLE && status.entry_source == 3)
+        {
+            uint32_t elapsed_us = (uint32_t)(now_us - stage_started_us);
+            if (status.ring_state == TRACK_RING_ENTER &&
+                elapsed_us >= TRACK_RING_PHOTO_ENTRY_TURN_MS * 1000u)
+            {
+                status.ring_state = TRACK_RING_INSIDE;
+                entry_clear_frames = exit_frames = 0;
+            }
+            else if (status.ring_state == TRACK_RING_EXIT &&
+                     elapsed_us >= TRACK_RING_PHOTO_EXIT_TURN_MS * 1000u)
+            {
+                TrackElements_FinishTurn(now_us);
+            }
+        }
     }
 }
 
@@ -143,28 +166,28 @@ static uint8_t row_transitions(const uint8_t *row, uint16_t cols)
     return count;
 }
 
-/* 在图像 5/6 高度及上下各 3 行投票，三行中至少两行达标。
- * 环岛附近误检斑马线时，先检查这些行的二值图，再调斑马线阈值/确认帧数。 */
+/* 实拍条纹位于第 74~90 行；在下方区域逐行搜索连续条纹带。
+ * 条纹会让本行扫线落入白色间隙，窗口中心使用最下方近车道路中线。 */
 static uint8_t update_zebra(const uint8_t *image, const uint8_t *mid, uint16_t rows, uint16_t cols, uint32_t now_us)
 {
-    uint16_t center = rows * 5u / 6u;
-    uint8_t votes = 0, maximum = 0, count;
-    int offset;
-    for (offset = -3; offset <= 3; offset += 3)
+    uint16_t first_row = rows * TRACK_ZEBRA_SCAN_TOP_PERCENT / 100u;
+    uint16_t last_row = rows * TRACK_ZEBRA_SCAN_BOTTOM_PERCENT / 100u;
+    uint8_t stripe_rows = 0, candidate = 0, maximum = 0, count;
+    int middle = mid[rows - 1] < cols ? mid[rows - 1] : cols / 2;
+    for (uint16_t y = first_row; y <= last_row; ++y)
     {
-        uint16_t y = (uint16_t)(center + offset);
         int lane_width = reference_width[y] ? reference_width[y] : cols / 2;
         int half = lane_width * TRACK_ZEBRA_ROI_PERCENT / 200;
-        int middle = mid[y] < cols ? mid[y] : cols / 2;
         int begin = middle - half, end = middle + half;
         if (begin < 0) begin = 0;
         if (end >= cols) end = cols - 1;
         count = row_transitions(image + y * cols + begin, (uint16_t)(end - begin + 1));
         if (count > maximum) maximum = count;
-        if (count >= TRACK_ZEBRA_TRANSITIONS) ++votes;
+        stripe_rows = count >= TRACK_ZEBRA_TRANSITIONS ? increment(stripe_rows) : 0;
+        if (stripe_rows >= TRACK_ZEBRA_MIN_ROWS) candidate = 1;
     }
     status.zebra_transitions = maximum;
-    if (votes >= 2)
+    if (candidate)
     {
         zebra_clear_frames = 0;
         zebra_seen_frames = increment(zebra_seen_frames);
@@ -187,7 +210,7 @@ static uint8_t update_zebra(const uint8_t *image, const uint8_t *mid, uint16_t r
         if (zebra_clear_frames >= TRACK_ZEBRA_CLEAR_FRAMES)
             status.zebra_present = 0;
     }
-    return votes >= 2 || status.zebra_present;
+    return candidate || status.zebra_present;
 }
 
 /* 左右分别保存跳变类型和坐标，避免原实现 pointSide 被另一侧覆盖。
@@ -519,9 +542,264 @@ static uint8_t exit_path(const uint8_t *image, const uint8_t *mid, uint16_t rows
     return 1;
 }
 
+/* Normalize either side to a left-facing image without copying pixels. */
+static uint8_t photo_pixel(const uint8_t *image, int y, int x, int cols, uint8_t side)
+{
+    return image[y * cols + (side == TRACK_SIDE_LEFT ? x : cols - 1 - x)];
+}
+
+/* Confirm the photographed lower tip using its contour and surrounding opening. */
+static jump_t photo_preview_side(const uint8_t *image, const uint8_t *inner, const uint8_t *outer,
+                                 uint16_t rows, uint16_t cols, uint8_t side)
+{
+    uint8_t reason;
+    return geometry_tip_side(image, inner, outer, rows, cols, side, &reason);
+}
+
+/* Side-connected lobe followed by a white opening and a smooth opposite edge. */
+static jump_t photo_entry_side(const uint8_t *image, const uint8_t *inner, const uint8_t *outer,
+                               uint16_t rows, uint16_t cols, uint8_t side)
+{
+    jump_t result = {0};
+    int top = -1, bottom = 0, peak = 0, peak_y = 0, last_width = 0;
+    for (int y = rows / 5; y < rows * 3 / 5; ++y)
+    {
+        int width = 0;
+        while (width < cols && photo_pixel(image, y, width, cols, side) == 0) ++width;
+        if (width >= cols / 8 && width <= cols * 3 / 5)
+        {
+            if (top < 0) top = y;
+            bottom = y;
+            last_width = width;
+            if (width > peak) { peak = width; peak_y = y; }
+        }
+        else if (top >= 0)
+        {
+            if (bottom - top + 1 >= rows / 15) break;
+            top = -1;
+            peak = 0;
+        }
+    }
+    if (top < rows / 5 + 3 || bottom - top + 1 < rows / 15 ||
+        bottom - top + 1 > rows / 3 || peak - last_width < cols / 40) return result;
+    int whites = 0, samples = 0, missing = 0, edge_rows = 0;
+    for (int y = top - 3; y < top; ++y)
+        for (int x = 2; x < peak; ++x)
+        { whites += photo_pixel(image, y, x, cols, side) == 255; ++samples; }
+    /* The first rounded lobe row can precede its contact with the side. */
+    if (!samples || whites * 100 < samples * 70) return result;
+    whites = samples = 0;
+    for (int y = bottom + 3; y < rows - 1; ++y)
+    {
+        missing += !edge_visible(inner[y], cols);
+        ++edge_rows;
+        for (int x = 2; x < cols / 16; ++x)
+        { whites += photo_pixel(image, y, x, cols, side) == 255; ++samples; }
+    }
+    if (edge_rows < rows / 4 || missing * 100 < edge_rows * 80 ||
+        !samples || whites * 100 < samples * 90) return result;
+    int lo = rows * 3 / 5, hi = rows - rows / 12 - 1, visible = 0;
+    if (!edge_visible(outer[lo], cols) || !edge_visible(outer[hi], cols)) return result;
+    for (int y = lo; y <= hi; ++y)
+    {
+        if (!edge_visible(outer[y], cols)) continue;
+        ++visible;
+        int residual = ((int)outer[y] - outer[lo]) * (hi - lo) -
+                       ((int)outer[hi] - outer[lo]) * (y - lo);
+        int tolerance = scaled_tolerance(4, cols, 188u) * (hi - lo);
+        if (residual > tolerance || residual < -tolerance) return result;
+    }
+    if (visible * 100 < (hi - lo + 1) * 90) return result;
+    result.type = 2;
+    result.side = side;
+    result.y = (uint16_t)peak_y;
+    result.x = (uint8_t)(side == TRACK_SIDE_LEFT ? peak - 1 : cols - peak);
+    return result;
+}
+
+static uint8_t photo_track(jump_t current, jump_t *previous, uint8_t votes,
+                           uint16_t rows, uint16_t cols)
+{
+    if (!current.type) { memset(previous, 0, sizeof(*previous)); return 0; }
+    int dx = (int)current.x - previous->x, dy = (int)current.y - previous->y;
+    int tx = scaled_tolerance(TRACK_JUMP_TRACK_X_PX, cols, 188u);
+    int ty = scaled_tolerance(TRACK_JUMP_TRACK_Y_PX, rows, 120u);
+    votes = current.side == previous->side && dx <= tx && dx >= -tx && dy <= ty && dy >= -ty ?
+            increment(votes) : 1;
+    *previous = current;
+    return votes;
+}
+
+/* Continuous white width measured from the ring side toward the opposite side. */
+static uint16_t photo_open_width(const uint8_t *image, int row, uint16_t cols, uint8_t side)
+{
+    int x = 2;
+    while (x < cols - 2 && photo_pixel(image, row, x, cols, side) == 255) ++x;
+    return (uint16_t)(x - 2);
+}
+
+/* A wide transverse white band leads into a narrower, side-open near road.
+ * Measure this region directly so a local boundary apex can move out of view. */
+static uint8_t photo_exit(const uint8_t *image, uint16_t rows, uint16_t cols, uint8_t side)
+{
+    int run = 0, run_width = 0, best_run = 0, band_width = 0, band_bottom = 0;
+    int required_rows = scaled_tolerance(TRACK_RING_PHOTO_EXIT_OPEN_ROWS, rows, 120u);
+    for (int y = rows / 3; y <= rows * 2 / 3; ++y)
+    {
+        int width = photo_open_width(image, y, cols, side);
+        if (width * 100 >= cols * TRACK_RING_PHOTO_EXIT_WHITE_PERCENT)
+        {
+            ++run;
+            run_width += width;
+            if (run > best_run)
+            {
+                best_run = run;
+                band_width = run_width / run;
+                band_bottom = y;
+            }
+        }
+        else
+        {
+            run = 0;
+            run_width = 0;
+        }
+    }
+    if (best_run < required_rows) return 0;
+
+    int total_width = 0, bounded_rows = 0;
+    int lower_top = rows * 3 / 4, lower_bottom = rows * 5 / 6;
+    for (int y = lower_top; y <= lower_bottom; ++y)
+    {
+        int width = photo_open_width(image, y, cols, side);
+        if (width >= cols / 4 && width < cols - 4)
+        {
+            total_width += width;
+            ++bounded_rows;
+        }
+    }
+    if (bounded_rows * 100 < (lower_bottom - lower_top + 1) * 80) return 0;
+    int required_gain = scaled_tolerance(TRACK_RING_PHOTO_EXIT_WIDTH_GAIN_PX, cols, 188u);
+    if (band_width - total_width / bounded_rows < required_gain) return 0;
+
+    /* Two columns inside the exit route must connect the band to the near road. */
+    int gap_rows = 0, missing_rows = 0;
+    for (int y = band_bottom + 1; y <= lower_bottom; ++y)
+    {
+        if (photo_pixel(image, y, cols / 6, cols, side) != 255 ||
+            photo_pixel(image, y, cols / 3, cols, side) != 255)
+        {
+            ++gap_rows;
+            ++missing_rows;
+            if (gap_rows > TRACK_RING_EXIT_MAX_GAP_ROWS ||
+                missing_rows > TRACK_RING_EXIT_MAX_MISSING_ROWS) return 0;
+        }
+        else gap_rows = 0;
+    }
+    return 1;
+}
+
+static void update_photo_ring(const uint8_t *image, const uint8_t *left, const uint8_t *mid,
+                              const uint8_t *right, uint16_t rows, uint16_t cols, uint32_t now_us)
+{
+    /* Timed entry/exit transitions run in Tick, including between camera frames. */
+    if (status.ring_state == TRACK_RING_ENTER || status.ring_state == TRACK_RING_EXIT)
+        return;
+    if (status.ring_state == TRACK_RING_INSIDE)
+    {
+        uint8_t side = (uint8_t)status.ring_side, target = 0, opening = 0, recovered = 0;
+        const uint8_t *inner = side == TRACK_SIDE_LEFT ? left : right;
+        const uint8_t *outer = side == TRACK_SIDE_LEFT ? right : left;
+        uint8_t valid = exit_path(image, mid, rows, cols, side, &target, &opening, &recovered);
+        uint8_t exit_seen = photo_exit(image, rows, cols, side);
+        jump_t entrance = photo_entry_side(image, inner, outer, rows, cols, side);
+        entry_clear_frames = !entrance.type && !status.zebra_blocked ? increment(entry_clear_frames) : 0;
+        if (entry_clear_frames >= TRACK_RING_ENTRY_CLEAR_FRAMES) status.exit_armed = 1;
+        status.exit_corner_row = 0;
+        status.exit_path_valid = valid;
+        status.exit_opening = exit_seen ? 4u : 0u;
+        status.exit_block_reason = '-';
+        if (!status.exit_armed) status.exit_block_reason = 'A';
+        else if (status.zebra_blocked) status.exit_block_reason = 'B';
+        else if (!valid) status.exit_block_reason = 'P';
+        else if (!exit_seen) status.exit_block_reason = 'O';
+        exit_frames = status.exit_block_reason == '-' ? increment(exit_frames) : 0;
+        status.exit_votes = exit_frames;
+        if (exit_frames >= TRACK_RING_EXIT_CONFIRM_FRAMES)
+        {
+            status.ring_state = TRACK_RING_EXIT;
+            stage_started_us = now_us;
+        }
+        return;
+    }
+    jump_t l = photo_preview_side(image, left, right, rows, cols, TRACK_SIDE_LEFT);
+    jump_t r = photo_preview_side(image, right, left, rows, cols, TRACK_SIDE_RIGHT);
+    jump_t preview = {0};
+    if (l.type && !r.type) preview = l;
+    if (r.type && !l.type) preview = r;
+    if (status.ring_state == TRACK_RING_NORMAL && !preview.type)
+        for (uint16_t y = 0; y < rows; ++y)
+            if (left[y] > 1 && right[y] < cols - 2 && right[y] > left[y] &&
+                right[y] - left[y] >= cols / 8 && right[y] - left[y] <= cols * 4 / 5)
+                reference_width[y] = right[y] - left[y];
+    if (!ring_armed)
+    {
+        ring_clear_frames = !l.type && !r.type ? increment(ring_clear_frames) : 0;
+        if (ring_clear_frames < TRACK_EVENT_FRAMES) return;
+        ring_armed = 1;
+    }
+    if (cooldown_active)
+    {
+        if ((uint32_t)(now_us - cooldown_start_us) < TRACK_RING_COOLDOWN_US) return;
+        cooldown_active = 0;
+    }
+    if (status.ring_state == TRACK_RING_NORMAL)
+    {
+        photo_preview_frames = photo_track(preview, &photo_preview, photo_preview_frames, rows, cols);
+        status.entry_geometry_frames = photo_preview_frames;
+        if (photo_preview_frames >= TRACK_RING_PHOTO_PREVIEW_FRAMES)
+        {
+            status.ring_state = TRACK_RING_APPROACH;
+            status.ring_side = (track_side_t)preview.side;
+            status.entry_source = 3;
+            approach_jump = preview;
+            approach_started_us = now_us;
+            photo_entry_frames = 0;
+        }
+        return;
+    }
+    /* Renew only the same spatially associated lower tip, preserving its side. */
+    if (preview.type && preview.side == status.ring_side)
+    {
+        int dx = (int)preview.x - approach_jump.x;
+        int dy = (int)preview.y - approach_jump.y;
+        int tx = scaled_tolerance(TRACK_RING_AV_MAX_X_PX, cols, 188u);
+        int ty = scaled_tolerance(TRACK_RING_AV_MAX_Y_PX, rows, 120u);
+        if (dx <= tx && dx >= -tx && dy <= ty && dy >= -ty)
+        {
+            approach_jump = preview;
+            approach_started_us = now_us;
+        }
+    }
+    uint8_t side = (uint8_t)status.ring_side;
+    jump_t entry = photo_entry_side(image, side == TRACK_SIDE_LEFT ? left : right,
+                                    side == TRACK_SIDE_LEFT ? right : left, rows, cols, side);
+    jump_t other = photo_entry_side(image, side == TRACK_SIDE_LEFT ? right : left,
+                                    side == TRACK_SIDE_LEFT ? left : right, rows, cols,
+                                    side == TRACK_SIDE_LEFT ? TRACK_SIDE_RIGHT : TRACK_SIDE_LEFT);
+    if (other.type) memset(&entry, 0, sizeof(entry));
+    if (entry.type) approach_started_us = now_us;
+    photo_entry_frames = photo_track(entry, &photo_entry, photo_entry_frames, rows, cols);
+    if (photo_entry_frames >= TRACK_RING_PHOTO_ENTRY_FRAMES) begin_ring(entry, now_us, 3);
+}
+
 static void update_ring(const uint8_t *image, const uint8_t *left, const uint8_t *mid,
                         const uint8_t *right, uint16_t rows, uint16_t cols, uint32_t now_us)
 {
+    if (TRACK_RING_PHOTO_ENABLE)
+    {
+        update_photo_ring(image, left, mid, right, rows, cols, now_us);
+        return;
+    }
     uint16_t v_min_row = status.ring_state < TRACK_RING_ENTER ?
         rows * TRACK_JUMP_V_MIN_ROW_PERCENT / 100u : 0u;
     jump_t lj = find_jump(left, rows, cols, TRACK_SIDE_LEFT, TRACK_JUMP_V_PX, v_min_row);

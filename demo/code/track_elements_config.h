@@ -2,14 +2,31 @@
 #ifndef TRACK_ELEMENTS_CONFIG_H
 #define TRACK_ELEMENTS_CONFIG_H
 
-/* 本版：单侧 V 连续确认后直接打角，不识别 A，不等待几何入口。原始三条线只读。 */
-#define TRACK_RING_ENABLE          1
-#define TRACK_ZEBRA_ENABLE         1
+/* 默认按实拍图的下方尖角、入口开口及出口宽白通路顺序识别。原始三条线只读。 */
+/* Photo sequence: lower tip -> side-connected lobe -> wide transverse exit opening.
+ * Set to 0 to use the retained legacy A/V implementation. */
+#ifndef TRACK_RING_PHOTO_ENABLE
+#define TRACK_RING_PHOTO_ENABLE 1
+#endif
+#define TRACK_RING_PHOTO_PREVIEW_FRAMES 2
+#define TRACK_RING_PHOTO_ENTRY_FRAMES 2
+/* Expire a photo preview only after this long without matching visual evidence. */
+#define TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS 6000u
+/* Fixed-angle command duration in milliseconds, independent of wheel speed. */
+#define TRACK_RING_PHOTO_ENTRY_TURN_MS 550u
+#define TRACK_RING_PHOTO_EXIT_TURN_MS 500u
+/* Exit opening measured from pixels; dimensions scale from 188x120. */
+#define TRACK_RING_PHOTO_EXIT_WHITE_PERCENT 80
+#define TRACK_RING_PHOTO_EXIT_OPEN_ROWS 5
+#define TRACK_RING_PHOTO_EXIT_WIDTH_GAIN_PX 20
+
+#define TRACK_RING_ENABLE 1
+#define TRACK_ZEBRA_ENABLE 1
 /* A 阈值保留现场设置；本版 TRACK_RING_REQUIRE_AV=0，A 完全不参与跳变识别。 */
-#define TRACK_JUMP_A_PX            10
+#define TRACK_JUMP_A_PX 10
 /* V 要求严格大于 20 个横向像素（至少 21）；连续确认后直接进入 CIRCLE。 */
-#define TRACK_JUMP_V_PX            20
-#define TRACK_RING_REQUIRE_AV     0
+#define TRACK_JUMP_V_PX 20
+#define TRACK_RING_REQUIRE_AV 0
 /* A→V 兼容参数，本版不用此候选等待时间。 */
 #define TRACK_RING_APPROACH_TIMEOUT_MS 1500u
 /* 检测上沿占原图高度百分比：34 对应 120 行原图第 40 行。
@@ -18,120 +35,129 @@
 /* V 位置回到共同扫描上沿：34%，120 行时特征 y=40..117，取消此前 65% 限制。
  * 调整上面的 TRACK_JUMP_SCAN_TOP_PERCENT：增大更靠下/更晚，减小更靠上/更早。 */
 #define TRACK_JUMP_V_MIN_ROW_PERCENT TRACK_JUMP_SCAN_TOP_PERCENT
-#define TRACK_EVENT_FRAMES         2
+#define TRACK_EVENT_FRAMES 2
 /* 连续帧必须跟踪同一位置的跳变，单位为 188×120 原图像素。 */
-#define TRACK_JUMP_TRACK_X_PX      12
-#define TRACK_JUMP_TRACK_Y_PX      8
+#define TRACK_JUMP_TRACK_X_PX 12
+#define TRACK_JUMP_TRACK_Y_PX 8
 /* A→V 兼容参数，本版不要求 A/V 位置关联；V 自身仍需逐帧位置连续。 */
-#define TRACK_RING_AV_MAX_X_PX     32
-#define TRACK_RING_AV_MAX_Y_PX     32
+#define TRACK_RING_AV_MAX_X_PX 32
+#define TRACK_RING_AV_MAX_Y_PX 32
 /* 关闭几何入口候选，直接 V 模式不使用 G 或几何尖端作为入环条件。 */
-#define TRACK_RING_GEOM_ENABLE          0
-#define TRACK_RING_GEOM_CONFIRM_FRAMES  3
+#define TRACK_RING_GEOM_ENABLE 0
+#define TRACK_RING_GEOM_CONFIRM_FRAMES 3
 /* 以下像素阈值按 188×120 原图缩放。 */
-#define TRACK_RING_GEOM_MIN_TIP_PX      12
-#define TRACK_RING_GEOM_SHOULDER_ROWS   10
-#define TRACK_RING_GEOM_MIN_RISE_PX     4
-#define TRACK_RING_GEOM_OPEN_ROWS       6
-#define TRACK_RING_GEOM_OUTER_SPAN      20
-#define TRACK_RING_GEOM_OUTER_ERROR_PX  4
-#define TRACK_RING_GEOM_WHITE_PERCENT   85
+#define TRACK_RING_GEOM_MIN_TIP_PX 12
+#define TRACK_RING_GEOM_SHOULDER_ROWS 10
+#define TRACK_RING_GEOM_MIN_RISE_PX 4
+#define TRACK_RING_GEOM_OPEN_ROWS 6
+#define TRACK_RING_GEOM_OUTER_SPAN 20
+#define TRACK_RING_GEOM_OUTER_ERROR_PX 4
+#define TRACK_RING_GEOM_WHITE_PERCENT 85
 /* 起跑屏蔽 1 s；一次动作后冷却 1 s，还需两侧特征先连续消失才能再次触发。 */
-#define TRACK_STARTUP_US           1000000u
-#define TRACK_RING_COOLDOWN_US     1000000u
+#define TRACK_STARTUP_US 1000000u
+#define TRACK_RING_COOLDOWN_US 1000000u
 
 /* 打角幅度（不是舵机动作速度）：从中位到该侧标定端点的百分比，100 为端点。
  * 已是 100 且端点已实测，不能继续增大；触发早晚调 TRACK_JUMP_SCAN_TOP_PERCENT。 */
-#define TRACK_RING_TURN_PERCENT    100
+#define TRACK_RING_TURN_PERCENT 100
 /* 按参考速度计的等效环内行程：40 计数/10 ms 时约 1200 ms。
  * 使用实际编码器反馈累积；车速变化时不会把固定毫秒数当固定位置。
  * 这是无厘米换算时的初始试验值，不等于已标定的完整一圈行程。
  * 调大=更晚允许出环，调小=更早允许出环；到达此行程仍须确认出口才退出 CIRCLE。 */
 #define TRACK_RING_REFERENCE_SPEED 40
-#define TRACK_RING_TURN_MS         1200u
+#define TRACK_RING_TURN_MS 1200u
 /* 入环后至少 300 ms 不确认出口，防止把入口立即当出口。 */
-#define TRACK_RING_ENTRY_GUARD_MS  300u
+#define TRACK_RING_ENTRY_GUARD_MS 300u
 /* 出口确认后再走参考速度下 300 ms 的等效行程，再交给出口引导。
  * 调大=确认出口后继续打角更久；调小=更早进入 GUIDE。 */
-#define TRACK_RING_EXIT_HOLD_MS    300u
+#define TRACK_RING_EXIT_HOLD_MS 300u
 #define TRACK_RING_EXIT_CONFIRM_FRAMES 3
-#define TRACK_RING_ENTRY_CLEAR_FRAMES  3
-#define TRACK_RING_RECOVER_FRAMES      4
+#define TRACK_RING_ENTRY_CLEAR_FRAMES 3
+#define TRACK_RING_RECOVER_FRAMES 4
 /* 路径最多跨过连续 2 行、总计 3 行缺失；长黑区仍拒绝。 */
-#define TRACK_RING_EXIT_MAX_GAP_ROWS    2
+#define TRACK_RING_EXIT_MAX_GAP_ROWS 2
 #define TRACK_RING_EXIT_MAX_MISSING_ROWS 3
 #define TRACK_RING_EXIT_MIN_COVER_PERCENT 85
 /* 1 优先延续车前近处道路方向，适用于相切环岛主路出口；0 用下面的左右支规则。 */
 #define TRACK_RING_EXIT_SELECT_FORWARD 1
 /* 防止找不到出口而持续绕圈：超时请求停车；不是自动恢复普通巡线。 */
-#define TRACK_RING_TIMEOUT_MS      6000u
+#define TRACK_RING_TIMEOUT_MS 6000u
 /* 当前试验：左环优先左支、右环优先右支；0 则镜像选择另一支。需实车核对出口。 */
 #define TRACK_RING_EXIT_TOWARD_RING 1
 /* 出口保持结束后，向实时出口引导角度平滑交接的时间。 */
-#define TRACK_RING_BLEND_MS        300u
+#define TRACK_RING_BLEND_MS 300u
 
 /* 斑马线参数：候选或已确认时抑制环岛触发，保留现有计数/停车行为。 */
-/* 每条检测行至少 7 次黑白跳变：误检可增大，漏检可减小；三行中至少两行满足。 */
-#define TRACK_ZEBRA_TRANSITIONS    7
+/* 搜索图像下方 55%~90% 高度，120 行图像对应第 66~108 行，含两端。 */
+#define TRACK_ZEBRA_SCAN_TOP_PERCENT 55
+#define TRACK_ZEBRA_SCAN_BOTTOM_PERCENT 90
+/* 至少连续 5 行各有 7 次黑白跳变，排除单行噪声和过薄的横向干扰。 */
+#define TRACK_ZEBRA_MIN_ROWS 5
+#define TRACK_ZEBRA_TRANSITIONS 7
 /* 只在估计赛道内部窗口统计跳变，不把整幅图的路外杂物计为斑马线。 */
-#define TRACK_ZEBRA_ROI_PERCENT    75
+#define TRACK_ZEBRA_ROI_PERCENT 75
 /* 斑马线连续 3 帧确认：增大减少短噪声计数，但未确认的候选帧也会抑制环岛。 */
 #define TRACK_ZEBRA_CONFIRM_FRAMES 3
 /* 连续 3 帧未达标才判离开：同一区域重复计数可增大，邻近两处被合并可减小。 */
-#define TRACK_ZEBRA_CLEAR_FRAMES   3
+#define TRACK_ZEBRA_CLEAR_FRAMES 3
 /* 两次计数至少间隔 700 ms，且需先确认离开：重复计数可增大，相邻区域漏计可减小。 */
-#define TRACK_ZEBRA_REARM_US       700000u
+#define TRACK_ZEBRA_REARM_US 700000u
 /* 计数在确认进入斑马线区域时发生，停车后保留显示，重新起跑时清零。 */
 /* 0 只检测计数；1 首次确认即请求停车；2 第二次确认请求停车，按实际发车位置选择。 */
-/* 暂时关闭斑马线自动停车；恢复时改回 2。 */
-// #define TRACK_ZEBRA_STOP_COUNT     2
-#define TRACK_ZEBRA_STOP_COUNT     0
+/* 首次确认斑马线并计数后请求停车。 */
+#define TRACK_ZEBRA_STOP_COUNT 1
 
-#if TRACK_RING_TURN_PERCENT < 1 || TRACK_RING_TURN_PERCENT > 100 || \
-    TRACK_RING_TURN_MS < 1 || TRACK_RING_TURN_MS > 10000 || \
-    TRACK_RING_REFERENCE_SPEED < 1 || TRACK_RING_REFERENCE_SPEED > 1000 || \
-    TRACK_RING_ENTRY_GUARD_MS < 1 || TRACK_RING_ENTRY_GUARD_MS > 10000 || \
-    TRACK_RING_BLEND_MS < 1 || TRACK_RING_BLEND_MS > 10000 || \
-    TRACK_RING_EXIT_HOLD_MS < 1 || TRACK_RING_EXIT_HOLD_MS > 10000 || \
-    TRACK_RING_TIMEOUT_MS <= TRACK_RING_TURN_MS + TRACK_RING_EXIT_HOLD_MS || \
-    TRACK_RING_TIMEOUT_MS > 60000 || \
-    TRACK_RING_EXIT_TOWARD_RING < 0 || TRACK_RING_EXIT_TOWARD_RING > 1 || \
-    TRACK_RING_EXIT_SELECT_FORWARD < 0 || TRACK_RING_EXIT_SELECT_FORWARD > 1 || \
-    TRACK_RING_EXIT_MAX_GAP_ROWS < 0 || TRACK_RING_EXIT_MAX_GAP_ROWS > 5 || \
-    TRACK_RING_EXIT_MAX_MISSING_ROWS < TRACK_RING_EXIT_MAX_GAP_ROWS || \
-    TRACK_RING_EXIT_MAX_MISSING_ROWS > 10 || \
+#if TRACK_ZEBRA_SCAN_TOP_PERCENT < 0 || TRACK_ZEBRA_SCAN_TOP_PERCENT >= TRACK_ZEBRA_SCAN_BOTTOM_PERCENT ||             \
+    TRACK_ZEBRA_SCAN_BOTTOM_PERCENT >= 100 || TRACK_ZEBRA_MIN_ROWS < 1 || TRACK_ZEBRA_MIN_ROWS > 255 ||                \
+    TRACK_ZEBRA_TRANSITIONS < 1 || TRACK_ZEBRA_TRANSITIONS > 255
+#error "Invalid zebra scan configuration"
+#endif
+
+#if TRACK_RING_TURN_PERCENT < 1 || TRACK_RING_TURN_PERCENT > 100 || TRACK_RING_TURN_MS < 1 ||                          \
+    TRACK_RING_TURN_MS > 10000 || TRACK_RING_REFERENCE_SPEED < 1 || TRACK_RING_REFERENCE_SPEED > 1000 ||               \
+    TRACK_RING_ENTRY_GUARD_MS < 1 || TRACK_RING_ENTRY_GUARD_MS > 10000 || TRACK_RING_BLEND_MS < 1 ||                   \
+    TRACK_RING_BLEND_MS > 10000 || TRACK_RING_EXIT_HOLD_MS < 1 || TRACK_RING_EXIT_HOLD_MS > 10000 ||                   \
+    TRACK_RING_TIMEOUT_MS <= TRACK_RING_TURN_MS + TRACK_RING_EXIT_HOLD_MS || TRACK_RING_TIMEOUT_MS > 60000 ||          \
+    TRACK_RING_EXIT_TOWARD_RING < 0 || TRACK_RING_EXIT_TOWARD_RING > 1 || TRACK_RING_EXIT_SELECT_FORWARD < 0 ||        \
+    TRACK_RING_EXIT_SELECT_FORWARD > 1 || TRACK_RING_EXIT_MAX_GAP_ROWS < 0 || TRACK_RING_EXIT_MAX_GAP_ROWS > 5 ||      \
+    TRACK_RING_EXIT_MAX_MISSING_ROWS < TRACK_RING_EXIT_MAX_GAP_ROWS || TRACK_RING_EXIT_MAX_MISSING_ROWS > 10 ||        \
     TRACK_RING_EXIT_MIN_COVER_PERCENT < 50 || TRACK_RING_EXIT_MIN_COVER_PERCENT > 100
 #error "Invalid direct ring turn configuration"
 #endif
 
-#if TRACK_RING_GEOM_ENABLE < 0 || TRACK_RING_GEOM_ENABLE > 1 || \
-    TRACK_RING_GEOM_CONFIRM_FRAMES < 3 || TRACK_RING_GEOM_CONFIRM_FRAMES > 255 || \
-    TRACK_RING_GEOM_MIN_TIP_PX < 3 || TRACK_RING_GEOM_MIN_TIP_PX > 100 || \
-    TRACK_RING_GEOM_SHOULDER_ROWS < 3 || TRACK_RING_GEOM_SHOULDER_ROWS > 30 || \
-    TRACK_RING_GEOM_MIN_RISE_PX < 1 || TRACK_RING_GEOM_MIN_RISE_PX > 50 || \
-    TRACK_RING_GEOM_OPEN_ROWS < 3 || TRACK_RING_GEOM_OPEN_ROWS > 20 || \
-    TRACK_RING_GEOM_OUTER_SPAN < 10 || TRACK_RING_GEOM_OUTER_SPAN > 40 || \
-    TRACK_RING_GEOM_OUTER_ERROR_PX < 1 || TRACK_RING_GEOM_OUTER_ERROR_PX > 20 || \
-    TRACK_RING_GEOM_WHITE_PERCENT < 50 || TRACK_RING_GEOM_WHITE_PERCENT > 100 || \
-    TRACK_RING_REQUIRE_AV < 0 || TRACK_RING_REQUIRE_AV > 1 || \
-    TRACK_RING_APPROACH_TIMEOUT_MS < 1 || TRACK_RING_APPROACH_TIMEOUT_MS > 10000 || \
-    TRACK_ZEBRA_ROI_PERCENT < 25 || TRACK_ZEBRA_ROI_PERCENT > 100 || \
-    TRACK_JUMP_SCAN_TOP_PERCENT < 1 || TRACK_JUMP_SCAN_TOP_PERCENT > 90 || \
-    TRACK_JUMP_V_MIN_ROW_PERCENT < TRACK_JUMP_SCAN_TOP_PERCENT || TRACK_JUMP_V_MIN_ROW_PERCENT > 90 || \
-    TRACK_JUMP_TRACK_X_PX < 1 || TRACK_JUMP_TRACK_X_PX > 254 || \
-    TRACK_JUMP_TRACK_Y_PX < 1 || TRACK_JUMP_TRACK_Y_PX > 254 || \
-    TRACK_RING_AV_MAX_X_PX < 1 || TRACK_RING_AV_MAX_X_PX > 254 || \
-    TRACK_RING_AV_MAX_Y_PX < 1 || TRACK_RING_AV_MAX_Y_PX > 254 || \
-    TRACK_JUMP_A_PX < 1 || TRACK_JUMP_A_PX > 254 || \
-    TRACK_JUMP_V_PX < 1 || TRACK_JUMP_V_PX > 254 || \
-    TRACK_EVENT_FRAMES < 1 || TRACK_EVENT_FRAMES > 255 || \
-    TRACK_ZEBRA_CONFIRM_FRAMES < 1 || TRACK_ZEBRA_CONFIRM_FRAMES > 255 || \
-    TRACK_ZEBRA_CLEAR_FRAMES < 1 || TRACK_ZEBRA_CLEAR_FRAMES > 255 || \
-    TRACK_ZEBRA_STOP_COUNT < 0 || TRACK_ZEBRA_STOP_COUNT > 255 || \
-    TRACK_RING_EXIT_CONFIRM_FRAMES < 1 || TRACK_RING_EXIT_CONFIRM_FRAMES > 255 || \
-    TRACK_RING_ENTRY_CLEAR_FRAMES < 1 || TRACK_RING_ENTRY_CLEAR_FRAMES > 255 || \
-    TRACK_RING_RECOVER_FRAMES < 1 || TRACK_RING_RECOVER_FRAMES > 255
+#if TRACK_RING_GEOM_ENABLE < 0 || TRACK_RING_GEOM_ENABLE > 1 || TRACK_RING_GEOM_CONFIRM_FRAMES < 3 ||                  \
+    TRACK_RING_GEOM_CONFIRM_FRAMES > 255 || TRACK_RING_GEOM_MIN_TIP_PX < 3 || TRACK_RING_GEOM_MIN_TIP_PX > 100 ||      \
+    TRACK_RING_GEOM_SHOULDER_ROWS < 3 || TRACK_RING_GEOM_SHOULDER_ROWS > 30 || TRACK_RING_GEOM_MIN_RISE_PX < 1 ||      \
+    TRACK_RING_GEOM_MIN_RISE_PX > 50 || TRACK_RING_GEOM_OPEN_ROWS < 3 || TRACK_RING_GEOM_OPEN_ROWS > 20 ||             \
+    TRACK_RING_GEOM_OUTER_SPAN < 10 || TRACK_RING_GEOM_OUTER_SPAN > 40 || TRACK_RING_GEOM_OUTER_ERROR_PX < 1 ||        \
+    TRACK_RING_GEOM_OUTER_ERROR_PX > 20 || TRACK_RING_GEOM_WHITE_PERCENT < 50 ||                                       \
+    TRACK_RING_GEOM_WHITE_PERCENT > 100 || TRACK_RING_REQUIRE_AV < 0 || TRACK_RING_REQUIRE_AV > 1 ||                   \
+    TRACK_RING_APPROACH_TIMEOUT_MS < 1 || TRACK_RING_APPROACH_TIMEOUT_MS > 10000 || TRACK_ZEBRA_ROI_PERCENT < 25 ||    \
+    TRACK_ZEBRA_ROI_PERCENT > 100 || TRACK_JUMP_SCAN_TOP_PERCENT < 1 || TRACK_JUMP_SCAN_TOP_PERCENT > 90 ||            \
+    TRACK_JUMP_V_MIN_ROW_PERCENT < TRACK_JUMP_SCAN_TOP_PERCENT || TRACK_JUMP_V_MIN_ROW_PERCENT > 90 ||                 \
+    TRACK_JUMP_TRACK_X_PX < 1 || TRACK_JUMP_TRACK_X_PX > 254 || TRACK_JUMP_TRACK_Y_PX < 1 ||                           \
+    TRACK_JUMP_TRACK_Y_PX > 254 || TRACK_RING_AV_MAX_X_PX < 1 || TRACK_RING_AV_MAX_X_PX > 254 ||                       \
+    TRACK_RING_AV_MAX_Y_PX < 1 || TRACK_RING_AV_MAX_Y_PX > 254 || TRACK_JUMP_A_PX < 1 || TRACK_JUMP_A_PX > 254 ||      \
+    TRACK_JUMP_V_PX < 1 || TRACK_JUMP_V_PX > 254 || TRACK_EVENT_FRAMES < 1 || TRACK_EVENT_FRAMES > 255 ||              \
+    TRACK_ZEBRA_CONFIRM_FRAMES < 1 || TRACK_ZEBRA_CONFIRM_FRAMES > 255 || TRACK_ZEBRA_CLEAR_FRAMES < 1 ||              \
+    TRACK_ZEBRA_CLEAR_FRAMES > 255 || TRACK_ZEBRA_STOP_COUNT < 0 || TRACK_ZEBRA_STOP_COUNT > 255 ||                    \
+    TRACK_RING_EXIT_CONFIRM_FRAMES < 1 || TRACK_RING_EXIT_CONFIRM_FRAMES > 255 || TRACK_RING_ENTRY_CLEAR_FRAMES < 1 || \
+    TRACK_RING_ENTRY_CLEAR_FRAMES > 255 || TRACK_RING_RECOVER_FRAMES < 1 || TRACK_RING_RECOVER_FRAMES > 255
 #error "Invalid track element confirmation/count configuration"
+#endif
+
+#if TRACK_RING_PHOTO_ENABLE < 0 || TRACK_RING_PHOTO_ENABLE > 1 || TRACK_RING_PHOTO_PREVIEW_FRAMES < 2 ||               \
+    TRACK_RING_PHOTO_PREVIEW_FRAMES > 10 || TRACK_RING_PHOTO_ENTRY_FRAMES < 2 || TRACK_RING_PHOTO_ENTRY_FRAMES > 10 || \
+    TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS < 100 || TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS > 60000 ||                      \
+    TRACK_RING_PHOTO_ENTRY_TURN_MS < 1 || TRACK_RING_PHOTO_ENTRY_TURN_MS > 2000 ||                                     \
+    TRACK_RING_PHOTO_EXIT_TURN_MS < 1 || TRACK_RING_PHOTO_EXIT_TURN_MS > 2000
+#error "Invalid photo ring configuration"
+#endif
+
+#if TRACK_RING_PHOTO_EXIT_WHITE_PERCENT < 60 || TRACK_RING_PHOTO_EXIT_WHITE_PERCENT > 95 ||                            \
+    TRACK_RING_PHOTO_EXIT_OPEN_ROWS < 3 || TRACK_RING_PHOTO_EXIT_OPEN_ROWS > 20 ||                                     \
+    TRACK_RING_PHOTO_EXIT_WIDTH_GAIN_PX < 5 || TRACK_RING_PHOTO_EXIT_WIDTH_GAIN_PX > 80
+#error "Invalid photo exit opening configuration"
 #endif
 
 #endif
