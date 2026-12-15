@@ -22,7 +22,7 @@ def main():
     board = (demo / 'user/inc/main.h').read_text(encoding='utf-8')
     definitions = '\n'.join(re.search(r'^#define ' + name + r'\b.*$', board, re.M).group(0) for name in (
         'SERVO_MOTOR_L_MAX', 'SERVO_MOTOR_R_MAX', 'SERVO_MOTOR_FREQ', 'SERVO_MOTOR_DUTY',
-        'MOTOR_ZEBRA_REVERSE_MS', 'MOTOR_ZEBRA_REVERSE_DUTY',
+        'MOTOR_ZEBRA_FORWARD_MS', 'MOTOR_ZEBRA_REVERSE_MS', 'MOTOR_ZEBRA_REVERSE_DUTY',
         'MOTOR1_FORWARD_DIR_LEVEL', 'MOTOR2_FORWARD_DIR_LEVEL'))
     common = r'''
 #ifndef VOFA_TEST_COMMON
@@ -142,7 +142,22 @@ static void start_zebra_stop(void)
 {
     send_command("target=40;");tick(0,0);
     status.stop_requested=1;status.zebra_count=TRACK_ZEBRA_STOP_COUNT;
-    Vofa_Tuning_StopForTrack();CHECK(speed_target==0);poll_main();
+    uint32 before_left=motor_duty[0],before_right=motor_duty[1];
+    float before_i=speed_pid_l.out_i;
+    Vofa_Tuning_StopForTrack();poll_main();
+    if(MOTOR_ZEBRA_FORWARD_MS>0)
+    {
+        CHECK(speed_target==40&&zebra_stop_waiting);
+        CHECK(motor_duty[0]==before_left&&motor_duty[1]==before_right);
+        near_angle(speed_pid_l.out_i,before_i);
+        uint32 detected=clock_us;
+        clock_us=detected+MOTOR_ZEBRA_FORWARD_MS*1000u-1u;
+        PIT_IRQHandler();CHECK(speed_target==40&&zebra_stop_waiting);
+        CHECK(motor_direction[0]==MOTOR1_FORWARD_DIR_LEVEL);
+        Vofa_Tuning_StopForTrack(); /* Do not extend the forward deadline. */
+        ++clock_us;PIT_IRQHandler();
+    }
+    CHECK(speed_target==0&&!zebra_stop_waiting);
 }
 static void reverse_stop_regressions(void)
 {
@@ -156,9 +171,9 @@ static void reverse_stop_regressions(void)
         start_zebra_stop();CHECK(motor_duty[0]==0&&motor_duty[1]==0);
         puts("PASS: zero-duration zebra stop clears PWM immediately.");return;
     }
-    for(unsigned wrap=0;wrap<2;++wrap)
+    for(unsigned wrap=0;wrap<3;++wrap)
     {
-        clock_us=wrap?0xffff0000u:1000000u;
+        clock_us=wrap==1?0xffff0000u:wrap==2?0xffff0000u-MOTOR_ZEBRA_FORWARD_MS*1000u:1000000u;
         start_zebra_stop();uint32 started=clock_us;
         CHECK(motor_duty[0]==MOTOR_ZEBRA_REVERSE_DUTY&&motor_duty[1]==MOTOR_ZEBRA_REVERSE_DUTY);
         CHECK(motor_direction[0]!=MOTOR1_FORWARD_DIR_LEVEL&&motor_direction[1]!=MOTOR2_FORWARD_DIR_LEVEL);
@@ -178,6 +193,20 @@ static void reverse_stop_regressions(void)
         for(int i=0;i<5;++i)tick(0,0);
         CHECK(motors_stopped);send_command("servo=93;");manual_angle(93);
     }
+    if(MOTOR_ZEBRA_FORWARD_MS>0)
+    {
+        send_command("target=40;");tick(0,0);
+        status.stop_requested=1;status.zebra_count=TRACK_ZEBRA_STOP_COUNT;
+        Vofa_Tuning_StopForTrack();CHECK(zebra_stop_waiting);
+        send_command("stop;");CHECK(!zebra_stop_waiting&&motor_duty[0]==0&&motor_duty[1]==0);
+        clock_us+=MOTOR_ZEBRA_FORWARD_MS*1000u;tick(0,0);
+        CHECK(motor_duty[0]==0&&motor_duty[1]==0);
+        send_command("target=40;");tick(0,0);
+        status.stop_requested=1;status.zebra_count=TRACK_ZEBRA_STOP_COUNT;
+        Vofa_Tuning_StopForTrack();send_command("target=25;");
+        CHECK(!zebra_stop_waiting&&speed_target==25&&!status.stop_requested);
+        clock_us+=MOTOR_ZEBRA_FORWARD_MS*1000u;tick(0,0);CHECK(speed_target==25);
+    }
     start_zebra_stop();send_command("stop;");
     CHECK(motor_duty[0]==0&&motor_duty[1]==0);
     tick(40,-40);CHECK(motor_duty[0]==0&&motor_duty[1]==0);
@@ -191,7 +220,7 @@ static void reverse_stop_regressions(void)
         tick(-40,40);CHECK(motor_duty[0]==MOTOR_ZEBRA_REVERSE_DUTY&&motor_duty[1]==MOTOR_ZEBRA_REVERSE_DUTY);
     }
     send_command("stop;");
-    puts("PASS: configured-duration zebra reverse, constant PWM, timeout/wrap, repeated trigger, manual-stop/restart cancellation and parked-only servo guard.");
+    puts("PASS: forward delay followed by configured-duration zebra reverse, constant PWM, timeout/wrap, repeated trigger, manual-stop/restart cancellation and parked-only servo guard.");
 }
 int main(void)
 {

@@ -21,20 +21,22 @@
 #define MOTOR1_PWM (PWM2_MODULE0_CHA_C6)
 #define MOTOR1_DIR (C7)
 // 左电机前进需要的DIR脚的电平 (GPIO_HIGH or GPIO_LOW) 请自行测试
-#define MOTOR1_FORWARD_DIR_LEVEL (GPIO_LOW)
+#define MOTOR1_FORWARD_DIR_LEVEL (GPIO_HIGH)
 // 右轮电机
 #define MOTOR2_PWM (PWM2_MODULE1_CHA_C8)
 #define MOTOR2_DIR (C9)
 // 右电机前进需要的DIR脚的电平 (GPIO_HIGH or GPIO_LOW) 请自行测试
 #define MOTOR2_FORWARD_DIR_LEVEL (GPIO_LOW)
 
-// 斑马线停车时先定时反转，再将两轮 PWM 清零。时间单位为毫秒，0 表示直接停止。
+// Keep the current target speed for this many milliseconds before reversing.
+#define MOTOR_ZEBRA_FORWARD_MS (100u)
+// Reverse duration in milliseconds; zero skips the reverse stage.
 #define MOTOR_ZEBRA_REVERSE_MS (100u)
 #define MOTOR_ZEBRA_REVERSE_DUTY (3000u) // PWM_DUTY_MAX=10000，1000 为 10%
 
 // Keep the duration within half of the 32-bit microsecond timer range.
-#if MOTOR_ZEBRA_REVERSE_MS < 0 || MOTOR_ZEBRA_REVERSE_MS > 2147483u || MOTOR_ZEBRA_REVERSE_DUTY < 0 ||                 \
-    MOTOR_ZEBRA_REVERSE_DUTY > 5000u
+#if MOTOR_ZEBRA_FORWARD_MS < 0 || MOTOR_ZEBRA_FORWARD_MS > 2147483u || MOTOR_ZEBRA_REVERSE_MS < 0 ||                   \
+    MOTOR_ZEBRA_REVERSE_MS > 2147483u || MOTOR_ZEBRA_REVERSE_DUTY < 0 || MOTOR_ZEBRA_REVERSE_DUTY > 5000u
 #error "Invalid zebra reverse-stop configuration"
 #endif
 

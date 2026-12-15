@@ -17,7 +17,7 @@
 #define TRACK_RING_PHOTO_EXIT_TURN_MS 500u
 /* Exit opening measured from pixels; dimensions scale from 188x120. */
 #define TRACK_RING_PHOTO_EXIT_WHITE_PERCENT 80
-#define TRACK_RING_PHOTO_EXIT_OPEN_ROWS 5
+#define TRACK_RING_PHOTO_EXIT_OPEN_ROWS 3
 #define TRACK_RING_PHOTO_EXIT_WIDTH_GAIN_PX 20
 
 #define TRACK_RING_ENABLE 1
@@ -104,8 +104,8 @@
 #define TRACK_ZEBRA_REARM_US 700000u
 /* 计数在确认进入斑马线区域时发生，停车后保留显示，重新起跑时清零。 */
 /* 0 只检测计数；1 首次确认即请求停车；2 第二次确认请求停车，按实际发车位置选择。 */
-/* 首次确认斑马线并计数后请求停车。 */
-#define TRACK_ZEBRA_STOP_COUNT 1
+/* ????????????????????? 1? */
+#define TRACK_ZEBRA_STOP_COUNT 0
 
 #if TRACK_ZEBRA_SCAN_TOP_PERCENT < 0 || TRACK_ZEBRA_SCAN_TOP_PERCENT >= TRACK_ZEBRA_SCAN_BOTTOM_PERCENT ||             \
     TRACK_ZEBRA_SCAN_BOTTOM_PERCENT >= 100 || TRACK_ZEBRA_MIN_ROWS < 1 || TRACK_ZEBRA_MIN_ROWS > 255 ||                \

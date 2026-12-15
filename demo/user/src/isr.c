@@ -52,6 +52,8 @@ static float speed_filtered_l = 0.0f;
 static float speed_filtered_r = 0.0f;
 static uint8 speed_filter_initialized = 0;
 
+volatile uint8 zebra_stop_waiting;
+static volatile uint32 zebra_stop_started_us;
 static volatile uint8 reverse_stop_active;
 static volatile uint32 reverse_stop_started_us, reverse_stop_duration_us;
 
@@ -59,11 +61,12 @@ static volatile uint32 reverse_stop_started_us, reverse_stop_duration_us;
 void Motor_SetReverseStop(uint32 duration_ms)
 {
     uint8 active = duration_ms > 0 && MOTOR_ZEBRA_REVERSE_DUTY > 0;
-    if (reverse_stop_active || active)
+    if (reverse_stop_active || zebra_stop_waiting || active)
     {
         stopped_samples = 0;
         motors_stopped = 0;
     }
+    zebra_stop_waiting = 0;
     pwm_set_duty(MOTOR1_PWM, 0);
     pwm_set_duty(MOTOR2_PWM, 0);
     gpio_set_level(MOTOR1_DIR, active ? !MOTOR1_FORWARD_DIR_LEVEL : MOTOR1_FORWARD_DIR_LEVEL);
@@ -77,6 +80,27 @@ void Motor_SetReverseStop(uint32 duration_ms)
     reverse_stop_duration_us = duration_ms * 1000u;
     reverse_stop_started_us = timer_get(GPT_TIM_1);
     reverse_stop_active = active;
+}
+
+/* Transition without waiting for the main loop or another camera image. */
+static void begin_zebra_reverse(void)
+{
+    speed_target = 0.0f;
+    Pid_Param_Init(&speed_pid_l, speed_pid_l.kp, speed_pid_l.ki, speed_pid_l.kd,
+                   speed_pid_l.imax, speed_pid_l.outmax);
+    Pid_Param_Init(&speed_pid_r, speed_pid_r.kp, speed_pid_r.ki, speed_pid_r.kd,
+                   speed_pid_r.imax, speed_pid_r.outmax);
+    Motor_SetReverseStop(MOTOR_ZEBRA_REVERSE_MS);
+}
+
+/* Caller masks interrupts. Repeated requests preserve the original deadline. */
+uint8 Motor_StartZebraStop(void)
+{
+    if (zebra_stop_waiting || reverse_stop_active || speed_target <= 0.0f) return 0;
+    zebra_stop_started_us = timer_get(GPT_TIM_1);
+    zebra_stop_waiting = 1;
+    if (MOTOR_ZEBRA_FORWARD_MS == 0) begin_zebra_reverse();
+    return 1;
 }
 
 void CSI_IRQHandler(void)
@@ -98,6 +122,10 @@ void PIT_IRQHandler(void)
         encoder_clear_count(ENCODER_1);                // 清空编码器计数
         encoder_data_2 = -encoder_get_count(ENCODER_2);
         encoder_clear_count(ENCODER_2);
+
+        if (zebra_stop_waiting &&
+            (uint32)(timer_get(GPT_TIM_1) - zebra_stop_started_us) >= MOTOR_ZEBRA_FORWARD_MS * 1000u)
+            begin_zebra_reverse();
 
         /* The timer runs in PIT even when no camera frame arrives. */
         if (reverse_stop_active &&

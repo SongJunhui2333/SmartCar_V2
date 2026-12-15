@@ -105,7 +105,7 @@ static char *skip_spaces(char *text)
 /* Update both motors' common target atomically; never change the tuned gains. */
 static void set_motor_target(float target, uint32 reverse_ms)
 {
-    uint8 restart = target > 0.0f && speed_target == 0.0f;
+    uint8 restart = target > 0.0f && (speed_target == 0.0f || zebra_stop_waiting);
     uint32 state = interrupt_global_disable();
     if (target == 0.0f || speed_target == 0.0f)
     {
@@ -137,16 +137,20 @@ void Vofa_Tuning_StopMotors(void)
     printf("# STOP\n");
 }
 
-/* Autonomous element stop: apply the configured pulse only for zebra finish. */
+/* Zebra finish keeps the target for the configured delay before reversing. */
 void Vofa_Tuning_StopForTrack(void)
 {
     const track_elements_status_t *elements = TrackElements_Status();
-    uint32 reverse_ms = 0;
+    uint8 started = 1;
     if (!elements->stop_requested || speed_target <= 0.0f) return;
     if (TRACK_ZEBRA_STOP_COUNT > 0 && elements->zebra_count >= TRACK_ZEBRA_STOP_COUNT)
-        reverse_ms = MOTOR_ZEBRA_REVERSE_MS;
-    set_motor_target(0.0f, reverse_ms);
-    printf("# STOP\n");
+    {
+        uint32 state = interrupt_global_disable();
+        started = Motor_StartZebraStop();
+        interrupt_global_enable(state);
+    }
+    else set_motor_target(0.0f, 0);
+    if (started) printf("# STOP\n");
 }
 
 static void process_command(char *line)

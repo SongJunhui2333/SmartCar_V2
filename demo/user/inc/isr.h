@@ -29,6 +29,9 @@ extern volatile int16 encoder_data_2;
 extern volatile uint8 motors_stopped;
 /* Caller holds the interrupt mask or executes in PIT; zero duration cancels. */
 void Motor_SetReverseStop(uint32 duration_ms);
+extern volatile uint8 zebra_stop_waiting;
+/* Caller masks interrupts. Starts the forward-delay/reverse/stop sequence once. */
+uint8 Motor_StartZebraStop(void);
 extern int16 encoder_data_3;
 extern int16 encoder_data_4;
 

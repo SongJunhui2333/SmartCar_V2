@@ -9,7 +9,7 @@ int Vofa_Tuning_TakeServoUpdate(void);
 float Vofa_Tuning_StoppedServoAngle(float center);
 /* Main-loop immediate stop command; also cancels a timed reverse pulse. */
 void Vofa_Tuning_StopMotors(void);
-/* Main-loop autonomous stop with the configured zebra reverse duration. */
+/* Main-loop autonomous stop with the configured forward delay and reverse duration. */
 void Vofa_Tuning_StopForTrack(void);
 void Vofa_Tuning_ApplyPending(void);
 void Vofa_Tuning_Publish(float mid_error, float left_edge, float right_edge, float servo_angle);
