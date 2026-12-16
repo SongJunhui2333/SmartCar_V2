@@ -17,12 +17,12 @@ typedef struct
     float kp;
     float ki;
     float kd;
+    uint8 pending;
 } tuning_params_t;
 
 /* All tuning/telemetry operations now run in main, never in the motor ISR. */
-static tuning_params_t requested;
-static tuning_params_t pending;
-static uint8 pending_valid;
+static tuning_params_t servo_tuning;
+static tuning_params_t diff_tuning;
 static uint8 applied_event;
 static float sample[VOFA_CHANNELS];
 static uint8 sample_ready;
@@ -35,10 +35,9 @@ static float manual_servo_angle;
 
 void Vofa_Tuning_Init(void)
 {
-    requested.kp = servo_pid.kp;
-    requested.ki = servo_pid.ki;
-    requested.kd = servo_pid.kd;
-    pending_valid = 0;
+    servo_tuning = (tuning_params_t){.kp = servo_pid.kp, .ki = servo_pid.ki, .kd = servo_pid.kd};
+    Speed_Diff_Pid_GetGains(&diff_tuning.kp, &diff_tuning.ki, &diff_tuning.kd);
+    diff_tuning.pending = 0;
     applied_event = 0;
     sample_ready = 0;
     last_send_us = timer_get(GPT_TIM_1);
@@ -61,23 +60,28 @@ float Vofa_Tuning_StoppedServoAngle(float center)
     return manual_servo_enabled && speed_target == 0.0f && motors_stopped ? manual_servo_angle : center;
 }
 
-/* Called immediately before Servo_Pid_Ctrl on the next processed image. */
+/* Apply queued gains before the next camera frame's track controllers run. */
 void Vofa_Tuning_ApplyPending(void)
 {
-    if (!pending_valid)
+    if (servo_tuning.pending)
     {
-        return;
+        servo_tuning.pending = 0;
+        servo_KP = servo_tuning.kp;
+        servo_KI = servo_tuning.ki;
+        servo_KD = servo_tuning.kd;
+        if (servo_pid.kp != servo_KP || servo_pid.ki != servo_KI || servo_pid.kd != servo_KD)
+        {
+            /* Reset I/D history on gain changes, retaining the calibrated offset bound. */
+            Servo_Pid_Init(servo_pid.outmax);
+        }
+        applied_event = 1;
     }
-    pending_valid = 0;
-    servo_KP = pending.kp;
-    servo_KI = pending.ki;
-    servo_KD = pending.kd;
-    if (servo_pid.kp != servo_KP || servo_pid.ki != servo_KI || servo_pid.kd != servo_KD)
+    if (diff_tuning.pending)
     {
-        /* Reset I/D history on gain changes, retaining the calibrated offset bound. */
-        Servo_Pid_Init(servo_pid.outmax);
+        diff_tuning.pending = 0;
+        Speed_Diff_Pid_SetGains(diff_tuning.kp, diff_tuning.ki, diff_tuning.kd);
+        applied_event = 1;
     }
-    applied_event = 1;
 }
 
 /* Same-frame preview-region means: error and left/right column coordinates. */
@@ -155,7 +159,6 @@ void Vofa_Tuning_StopForTrack(void)
 
 static void process_command(char *line)
 {
-    tuning_params_t next = requested;
     char *name = skip_spaces(line);
     char *end = name + strlen(name);
     char *value_text;
@@ -182,6 +185,13 @@ static void process_command(char *line)
     if (!strcmp(name, "get"))
     {
         printf("# SERVO kp=%.6f ki=%.6f kd=%.6f\n", servo_pid.kp, servo_pid.ki, servo_pid.kd);
+        return;
+    }
+    if (!strcmp(name, "diff_get"))
+    {
+        float kp, ki, kd;
+        Speed_Diff_Pid_GetGains(&kp, &ki, &kd);
+        printf("# DIFF kp=%.6f ki=%.6f kd=%.6f\n", (double)kp, (double)ki, (double)kd);
         return;
     }
     if (!strcmp(name, "elements"))
@@ -268,25 +278,27 @@ static void process_command(char *line)
         printf("# TARGET_SET\n");
         return;
     }
-    if (!strcmp(name, "kp") || !strcmp(name, "servo_kp"))
+    tuning_params_t *tuning = &servo_tuning;
+    if (!strncmp(name, "diff_", 5))
     {
-        next.kp = value;
+        tuning = &diff_tuning;
+        name += 5;
     }
-    else if (!strcmp(name, "ki") || !strcmp(name, "servo_ki"))
+    else if (!strncmp(name, "servo_", 6))
     {
-        next.ki = value;
+        name += 6;
     }
-    else if (!strcmp(name, "kd") || !strcmp(name, "servo_kd"))
-    {
-        next.kd = value;
-    }
+
+    if (!strcmp(name, "kp"))
+        tuning->kp = value;
+    else if (!strcmp(name, "ki"))
+        tuning->ki = value;
+    else if (!strcmp(name, "kd"))
+        tuning->kd = value;
     else
-    {
         goto invalid;
-    }
-    requested = next;
-    pending = next;
-    pending_valid = 1;
+
+    tuning->pending = 1;
     printf("# QUEUED\n");
     return;
 

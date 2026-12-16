@@ -187,6 +187,43 @@ static void update_track_motion(uint32 now_us)
     TrackElements_SetSpeed(((float)left_count + (float)right_count) * 0.5f);
 }
 
+// 基础速度和大弯道差速均使用当前帧的中线偏差，参数在 main.h 的 MOTOR_SPEED_*。
+static void update_track_speed(float mid_error_px, float dt, const track_elements_status_t *elements)
+{
+    // 斑马线延时前进期间沿用触发前的两轮目标。
+    if (elements->stop_requested || speed_target <= 0.0f)
+        return;
+
+    float error_px = mid_error_px < 0.0f ? -mid_error_px : mid_error_px;
+    float curve_ratio = constrain_float((error_px - MOTOR_SPEED_ERROR_DEADBAND_PX) /
+                                        (float)(MOTOR_SPEED_ERROR_FULL_PX - MOTOR_SPEED_ERROR_DEADBAND_PX),
+                                        0.0f, 1.0f);
+    float curve_min_scale = MOTOR_SPEED_CURVE_PERCENT / 100.0f;
+    float scale = 1.0f - curve_ratio * (1.0f - curve_min_scale);
+
+    float diff_error = 0.0f;
+    if (elements->ring_state != TRACK_RING_NORMAL)
+    {
+        // 环岛阶段沿用现有限速及舵机控制，两轮同速。
+        scale = MIN(scale, MOTOR_SPEED_RING_PERCENT / 100.0f);
+    }
+    else if (error_px > MOTOR_SPEED_DIFF_START_PX)
+    {
+        // 图像中线在左侧时误差为正，只用超出阈值的部分计算差速。
+        float excess_px = error_px - MOTOR_SPEED_DIFF_START_PX;
+        diff_error = mid_error_px > 0.0f ? excess_px : -excess_px;
+    }
+
+    // 两个比例一起更新，避免 PIT 读取一新一旧，或覆盖中断刚执行的停车。
+    uint32 irq_state = interrupt_global_disable();
+    if (speed_target > 0.0f)
+    {
+        speed_track_scale = scale;
+        Speed_Diff_Pid_Update(diff_error, dt);
+    }
+    interrupt_global_enable(irq_state);
+}
+
 /* 入环和出环阶段短时固定打角，环内使用正常巡线角度。
  * Raw track lines remain read-only; stopping/restarting clears transition state. */
 static track_ring_state_t steering_previous_state = TRACK_RING_NORMAL;
@@ -343,16 +380,17 @@ int main(void)
                 left_sum += left_line[row];
                 right_sum += right_line[row];
             }
+            // 舵机与差速 PID 共用实际帧间隔，uint32 差值可处理计时器回绕。
+            uint32 servo_now_us = timer_get(GPT_TIM_1);
+            float servo_dt = (uint32)(servo_now_us - servo_last_time_us) * 0.000001f;
+            servo_last_time_us = servo_now_us;
             float mid_err = (MT9V03X_W / 2) - mid_sum / (float)preview_rows;
+            Vofa_Tuning_ApplyPending();
+            update_track_speed(mid_err, servo_dt, elements);
             if (elements->ring_state == TRACK_RING_GUIDE)
                 mid_err = (MT9V03X_W / 2) - (float)elements->exit_guide_mid;
             float left_mean = left_sum / (float)preview_rows;
             float right_mean = right_sum / (float)preview_rows;
-            // 按实际处理帧间隔计算 PID；uint32 差值可处理计时器回绕。
-            uint32 servo_now_us = timer_get(GPT_TIM_1);
-            float servo_dt = (uint32)(servo_now_us - servo_last_time_us) * 0.000001f;
-            servo_last_time_us = servo_now_us;
-            Vofa_Tuning_ApplyPending();
             if (elements->ring_state != last_control_state)
             {
                 // CHECK 与普通巡线使用同一控制器，不能因普通 A 候选清掉 I/D。

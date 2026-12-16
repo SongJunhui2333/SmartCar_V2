@@ -25,7 +25,14 @@ typedef struct
 extern pid_param_t speed_pid_l;  // 电机PID
 extern pid_param_t speed_pid_r;  // 电机PID
 extern float speed_KP, speed_KI,speed_KD, speed_IMAX, speed_OUTMAX;
-extern volatile float speed_target;                      // 目标速度
+extern volatile float speed_target;             // 直道目标速度，单位为编码器计数/10 ms，0 表示停止
+extern volatile float speed_track_scale;        // 主循环根据中线偏差和环岛状态更新的速度比例
+extern volatile float speed_track_diff_ratio;   // 正值表示左轮减速、右轮加速
+void Speed_Diff_Pid_Update(float error, float dt);
+void Speed_Diff_Pid_Reset(void);
+void Speed_Diff_Pid_GetGains(float *kp, float *ki, float *kd);
+void Speed_Diff_Pid_SetGains(float kp, float ki, float kd);
+
 extern float speed_real;                        // 实际速度
 extern float speed_pwm;                         // 施加在电机上的PWM占空比
 

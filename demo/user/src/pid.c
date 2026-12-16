@@ -1,8 +1,13 @@
 #include "pid.h"
+#include "main.h"
 
-// 电机PID初始化参数
-float speed_KP = 70.0, speed_KI = 200, speed_KD = 0.0, speed_IMAX = 5000.0, speed_OUTMAX = 5000.0;
-volatile float speed_target = 45.0;
+// 电机速度环：Kp 决定当前速度误差引起的 PWM 调整幅度，Ki 决定持续误差的积分修正速度。
+float speed_KP = 90.0f, speed_KI = 260.0f, speed_KD = 0.0f;
+float speed_IMAX = 5000.0f, speed_OUTMAX = 5000.0f;
+// 在 main.h 设置直道目标，巡线比例和差速比例共同决定两轮目标。
+volatile float speed_target = MOTOR_SPEED_STRAIGHT_DEFAULT;
+volatile float speed_track_scale = 1.0f;
+volatile float speed_track_diff_ratio = 0.0f;
 float speed_real = 0.0;
 float speed_pwm = 0.0;
 
@@ -14,6 +19,14 @@ pid_param_t speed_pid_r; // 电机PID
 float servo_KP = 0.32f, servo_KI = 0.025f, servo_KD = 0.025f;
 pid_param_t servo_pid;
 static uint8 servo_pid_started = 0;
+
+static pid_param_t speed_diff_pid = {
+    .kp = MOTOR_SPEED_DIFF_KP,
+    .ki = MOTOR_SPEED_DIFF_KI,
+    .kd = MOTOR_SPEED_DIFF_KD,
+    .imax = MOTOR_SPEED_DIFF_MAX_PERCENT / 100.0f,
+    .outmax = MOTOR_SPEED_DIFF_MAX_PERCENT / 100.0f,
+};
 
 /*******************************************************************************
  * 函 数 名         : My_Pid_Init
@@ -57,48 +70,90 @@ void Servo_Pid_Init(float max_offset)
     servo_pid_started = 0;
 }
 
-float Servo_Pid_Ctrl(float error, float dt)
+static float pid_signed_ctrl(pid_param_t *pid, float error, float dt, uint8 use_history)
 {
     float next_i;
     float candidate_out;
-    float integral_limit = MIN(servo_pid.imax, servo_pid.outmax);
+    float integral_limit = MIN(pid->imax, pid->outmax);
 
-    servo_pid.out_p = servo_pid.kp * error;
+    pid->out_p = pid->kp * error;
     // 首帧、无有效间隔或超过 200 ms 未更新时清除历史，避免微分突跳和积分跨越长空档。
-    if (!(dt > 0.0f && dt <= 0.2f))
+    if (!use_history || !(dt > 0.0f && dt <= 0.2f))
     {
-        servo_pid_started = 0;
-    }
-    if (!servo_pid_started)
-    {
-        servo_pid.out_i = 0.0f;
-        servo_pid.out_d = 0.0f;
-        servo_pid_started = 1;
+        pid->out_i = 0.0f;
+        pid->out_d = 0.0f;
     }
     else
     {
-        servo_pid.out_d = servo_pid.kd * (error - servo_pid.last_error) / dt;
-        if (servo_pid.ki > 0.0f)
+        pid->out_d = pid->kd * (error - pid->last_error) / dt;
+        if (pid->ki > 0.0f)
         {
-            next_i = constrain_float(servo_pid.out_i + servo_pid.ki * error * dt, -integral_limit, integral_limit);
+            next_i = constrain_float(pid->out_i + pid->ki * error * dt, -integral_limit, integral_limit);
         }
         else
         {
             next_i = 0.0f;
-            servo_pid.out_i = 0.0f;
+            pid->out_i = 0.0f;
         }
-        candidate_out = servo_pid.out_p + next_i + servo_pid.out_d;
-        // 双向角度限幅下的条件积分：允许退出饱和，禁止继续向饱和方向累积。
-        if (!((candidate_out > servo_pid.outmax && error > 0.0f) ||
-              (candidate_out < -servo_pid.outmax && error < 0.0f)))
+        candidate_out = pid->out_p + next_i + pid->out_d;
+        // 双向限幅下的条件积分：允许退出饱和，禁止继续向饱和方向累积。
+        if (!((candidate_out > pid->outmax && error > 0.0f) ||
+              (candidate_out < -pid->outmax && error < 0.0f)))
         {
-            servo_pid.out_i = next_i;
+            pid->out_i = next_i;
         }
     }
-    servo_pid.last_error = error;
-    servo_pid.out =
-        constrain_float(servo_pid.out_p + servo_pid.out_i + servo_pid.out_d, -servo_pid.outmax, servo_pid.outmax);
-    return servo_pid.out;
+    pid->last_error = error;
+    pid->out =
+        constrain_float(pid->out_p + pid->out_i + pid->out_d, -pid->outmax, pid->outmax);
+    return pid->out;
+}
+
+float Servo_Pid_Ctrl(float error, float dt)
+{
+    float output = pid_signed_ctrl(&servo_pid, error, dt, servo_pid_started);
+    servo_pid_started = 1;
+    return output;
+}
+
+void Speed_Diff_Pid_Reset(void)
+{
+    speed_track_diff_ratio = 0.0f;
+    // 误差历史置零，下一次介入时由 PID 清除积分和微分。
+    speed_diff_pid.last_error = 0.0f;
+}
+
+void Speed_Diff_Pid_GetGains(float *kp, float *ki, float *kd)
+{
+    *kp = speed_diff_pid.kp;
+    *ki = speed_diff_pid.ki;
+    *kd = speed_diff_pid.kd;
+}
+
+void Speed_Diff_Pid_SetGains(float kp, float ki, float kd)
+{
+    if (kp == speed_diff_pid.kp && ki == speed_diff_pid.ki && kd == speed_diff_pid.kd)
+        return;
+
+    // 参数变更后清除积分和微分历史，下一帧按新参数计算差速。
+    uint32 irq_state = interrupt_global_disable();
+    Pid_Param_Init(&speed_diff_pid, kp, ki, kd, speed_diff_pid.imax, speed_diff_pid.outmax);
+    interrupt_global_enable(irq_state);
+}
+
+// 输入为超过介入阈值的有符号像素偏差，输出为基础速度的有符号比例。
+void Speed_Diff_Pid_Update(float error, float dt)
+{
+    if (error == 0.0f)
+    {
+        Speed_Diff_Pid_Reset();
+        return;
+    }
+
+    // 转向换边时重新计算，避免带入上一弯的积分和微分。
+    float ratio = pid_signed_ctrl(&speed_diff_pid, error, dt, error * speed_diff_pid.last_error > 0.0f);
+    // 回正时微分可以减小差速，但禁止把差速反向施加到当前弯道。
+    speed_track_diff_ratio = error > 0.0f ? MAX(ratio, 0.0f) : MIN(ratio, 0.0f);
 }
 
 /*******************************************************************************

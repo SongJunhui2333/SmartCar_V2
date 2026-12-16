@@ -14,6 +14,10 @@ def main():
     source = (demo / 'user/src/main.c').read_text(encoding='utf-8')
     steering = source[source.index('static track_ring_state_t steering_previous_state'):
                       source.index('\nint main(void)', source.index('static track_ring_state_t steering_previous_state'))]
+    speed_start = source.index('static void update_track_speed(')
+    speed_control = source[speed_start:source.index('\n/*', speed_start)]
+    assert source.count("update_track_speed(mid_err, servo_dt, elements);") == 1
+    assert source.index("Vofa_Tuning_ApplyPending();") < source.index("update_track_speed(mid_err, servo_dt, elements);")
     assert source.count("Vofa_Tuning_StopForTrack();") == 2
     command_update = re.search(r'if \(Vofa_Tuning_TakeServoUpdate\(\)\)\s+apply_steering\([^;]+;', source).group(0)
     isr = (demo / 'user/src/isr.c').read_text(encoding='utf-8')
@@ -23,7 +27,11 @@ def main():
     definitions = '\n'.join(re.search(r'^#define ' + name + r'\b.*$', board, re.M).group(0) for name in (
         'SERVO_MOTOR_L_MAX', 'SERVO_MOTOR_R_MAX', 'SERVO_MOTOR_FREQ', 'SERVO_MOTOR_DUTY',
         'MOTOR_ZEBRA_FORWARD_MS', 'MOTOR_ZEBRA_REVERSE_MS', 'MOTOR_ZEBRA_REVERSE_DUTY',
-        'MOTOR1_FORWARD_DIR_LEVEL', 'MOTOR2_FORWARD_DIR_LEVEL'))
+        'MOTOR1_FORWARD_DIR_LEVEL', 'MOTOR2_FORWARD_DIR_LEVEL',
+        'MOTOR_SPEED_STRAIGHT_DEFAULT', 'MOTOR_SPEED_ERROR_DEADBAND_PX', 'MOTOR_SPEED_ERROR_FULL_PX',
+        'MOTOR_SPEED_CURVE_PERCENT', 'MOTOR_SPEED_RING_PERCENT',
+        'MOTOR_SPEED_DIFF_START_PX', 'MOTOR_SPEED_DIFF_KP', 'MOTOR_SPEED_DIFF_KI',
+        'MOTOR_SPEED_DIFF_KD', 'MOTOR_SPEED_DIFF_MAX_PERCENT'))
     common = r'''
 #ifndef VOFA_TEST_COMMON
 #define VOFA_TEST_COMMON
@@ -116,7 +124,7 @@ void pwm_set_duty(unsigned pin,uint32 duty)
 }
 const track_elements_status_t *TrackElements_Status(void) {return &status;}
 void TrackElements_Init(void) {memset(&status,0,sizeof(status));}
-''' + shared + pit + steering + r'''
+''' + shared + pit + steering + speed_control + r'''
 static void poll_main(void)
 {
     Vofa_Tuning_Poll();
@@ -138,6 +146,156 @@ static void manual_angle(float expected)
     /* A subsequent camera/PID angle cannot override a parked manual angle. */
     near_angle(apply_steering(servo_motor_duty_middle+4),expected);
 }
+static void check_track_speed(void)
+{
+    float deadband = MOTOR_SPEED_ERROR_DEADBAND_PX;
+    float full_error = MOTOR_SPEED_ERROR_FULL_PX;
+    float curve_scale = MOTOR_SPEED_CURVE_PERCENT / 100.0f;
+    float ring_cap = MOTOR_SPEED_RING_PERCENT / 100.0f;
+    send_command("target=40;");
+
+    update_track_speed(0.0f, 0.02f, &status);
+    near_angle(speed_track_scale, 1.0f);
+    update_track_speed(deadband, 0.02f, &status);
+    near_angle(speed_track_scale, 1.0f);
+    update_track_speed(-(deadband + full_error) / 2.0f, 0.02f, &status);
+    near_angle(speed_track_scale, (1.0f + curve_scale) / 2.0f);
+    update_track_speed(full_error + 1.0f, 0.02f, &status);
+    near_angle(speed_track_scale, curve_scale);
+
+    const track_ring_state_t ring_states[] = {
+        TRACK_RING_APPROACH, TRACK_RING_ENTER, TRACK_RING_INSIDE, TRACK_RING_EXIT, TRACK_RING_GUIDE
+    };
+    for (unsigned i = 0; i < sizeof(ring_states) / sizeof(ring_states[0]); ++i)
+    {
+        status.ring_state = ring_states[i];
+        update_track_speed(0.0f, 0.02f, &status);
+        near_angle(speed_track_scale, ring_cap);
+        update_track_speed(-full_error, 0.02f, &status);
+        near_angle(speed_track_scale, MIN(ring_cap, curve_scale));
+        near_angle(speed_track_diff_ratio, 0.0f);
+    }
+
+    status.ring_state = TRACK_RING_NORMAL;
+    status.stop_requested = 1;
+    update_track_speed(0.0f, 0.02f, &status);
+    near_angle(speed_track_scale, MIN(ring_cap, curve_scale));
+    status.stop_requested = 0;
+
+    float diff_limit = MOTOR_SPEED_DIFF_MAX_PERCENT / 100.0f;
+    float ratio = MIN(MOTOR_SPEED_DIFF_KP * MAX(full_error - MOTOR_SPEED_DIFF_START_PX, 0.0f), diff_limit);
+    update_track_speed(full_error, 0.02f, &status);
+    tick(10, -20);
+    near_angle(speed_pid_l.last_error + speed_filtered_l, 40.0f * curve_scale * (1.0f - ratio));
+    near_angle(speed_pid_r.last_error + speed_filtered_r, 40.0f * curve_scale * (1.0f + ratio));
+
+    send_command("target=30;");
+    update_track_speed(-full_error, 0.02f, &status);
+    tick(10, -20);
+    near_angle(speed_pid_l.last_error + speed_filtered_l, 30.0f * curve_scale * (1.0f + ratio));
+    near_angle(speed_pid_r.last_error + speed_filtered_r, 30.0f * curve_scale * (1.0f - ratio));
+
+    update_track_speed(0.0f, 0.02f, &status);
+    near_angle(speed_track_scale, 1.0f);
+    send_command("stop;");
+    update_track_speed(full_error, 0.02f, &status);
+    tick(0, 0);
+    CHECK(speed_target == 0.0f && motor_duty[0] == 0 && motor_duty[1] == 0);
+    near_angle(speed_track_scale, 1.0f);
+    puts("PASS: track speed curve, ring limits, VOFA base speed and stop priority.");
+}
+
+static void check_track_differential(void)
+{
+    const float dt = 0.02f;
+    const float start = MOTOR_SPEED_DIFF_START_PX;
+    const float limit = MOTOR_SPEED_DIFF_MAX_PERCENT / 100.0f;
+    send_command("target=40;");
+
+    update_track_speed(start, dt, &status);
+    near_angle(speed_track_diff_ratio, 0.0f);
+    update_track_speed(start + 2.0f, dt, &status);
+    near_angle(speed_track_diff_ratio, MIN(2.0f * MOTOR_SPEED_DIFF_KP, limit));
+    update_track_speed(start + 3.0f, dt, &status);
+    float expected = 3.0f * MOTOR_SPEED_DIFF_KP + 3.0f * MOTOR_SPEED_DIFF_KI * dt + MOTOR_SPEED_DIFF_KD / dt;
+    near_angle(speed_track_diff_ratio, MIN(expected, limit));
+    update_track_speed(-(start + 2.0f), dt, &status);
+    near_angle(speed_track_diff_ratio, -MIN(2.0f * MOTOR_SPEED_DIFF_KP, limit));
+    update_track_speed(-(start + 50.0f), 0.25f, &status);
+    near_angle(speed_track_diff_ratio, -MIN(50.0f * MOTOR_SPEED_DIFF_KP, limit));
+    update_track_speed(-start, dt, &status);
+    near_angle(speed_track_diff_ratio, 0.0f);
+
+    update_track_speed(start + 4.0f, dt, &status);
+    status.ring_state = TRACK_RING_APPROACH;
+    update_track_speed(start + 4.0f, dt, &status);
+    near_angle(speed_track_diff_ratio, 0.0f);
+    status.ring_state = TRACK_RING_NORMAL;
+
+    update_track_speed(start + 4.0f, dt, &status);
+    near_angle(speed_track_diff_ratio, MIN(4.0f * MOTOR_SPEED_DIFF_KP, limit));
+    status.stop_requested = 1;
+    update_track_speed(0.0f, dt, &status);
+    near_angle(speed_track_diff_ratio, MIN(4.0f * MOTOR_SPEED_DIFF_KP, limit));
+    status.stop_requested = 0;
+    send_command("stop;");
+    near_angle(speed_track_diff_ratio, 0.0f);
+    send_command("target=40;");
+    tick(10, -20);
+    near_angle(speed_pid_l.last_error + speed_filtered_l, speed_pid_r.last_error + speed_filtered_r);
+    send_command("stop;");
+    puts("PASS: differential PID threshold, P/I/D response, direction, limit, ring and stop/restart.");
+}
+
+static void check_differential_tuning(void)
+{
+    const float start = MOTOR_SPEED_DIFF_START_PX;
+    const float dt = 0.02f;
+    const float limit = MOTOR_SPEED_DIFF_MAX_PERCENT / 100.0f;
+    float kp, ki, kd;
+    send_command("target=40;");
+    update_track_speed(start + 3.0f, dt, &status);
+    update_track_speed(start + 4.0f, dt, &status);
+
+    send_command("diff_kp=0.02;servo_ki=0.01;diff_ki:0.05;diff_kd=0.0005;");
+    Speed_Diff_Pid_GetGains(&kp, &ki, &kd);
+    near_angle(kp, MOTOR_SPEED_DIFF_KP);
+    near_angle(ki, MOTOR_SPEED_DIFF_KI);
+    near_angle(kd, MOTOR_SPEED_DIFF_KD);
+    near_angle(servo_pid.ki, 0.02f);
+
+    Vofa_Tuning_ApplyPending();
+    send_command("diff_get;");
+    Speed_Diff_Pid_GetGains(&kp, &ki, &kd);
+    near_angle(kp, 0.02f);
+    near_angle(ki, 0.05f);
+    near_angle(kd, 0.0005f);
+    near_angle(servo_pid.kp, 0.45f);
+    near_angle(servo_pid.ki, 0.01f);
+    near_angle(servo_pid.kd, 0.003f);
+    near_angle(speed_pid_l.kp, speed_KP);
+    near_angle(speed_pid_r.ki, speed_KI);
+
+    update_track_speed(start + 2.0f, dt, &status);
+    near_angle(speed_track_diff_ratio, MIN(2.0f * kp, limit)); /* Changed gains reset I/D history. */
+    update_track_speed(start + 3.0f, dt, &status);
+    near_angle(speed_track_diff_ratio, MIN(3.0f * kp + 3.0f * ki * dt + kd / dt, limit));
+    tick(10, -20);
+    float base = speed_target * speed_track_scale;
+    near_angle(speed_pid_l.last_error + speed_filtered_l, base * (1.0f - speed_track_diff_ratio));
+    near_angle(speed_pid_r.last_error + speed_filtered_r, base * (1.0f + speed_track_diff_ratio));
+
+    send_command("diff_kp=-1;diff_ki=nan;diff_kd=inf;diff_bad=1;diff_kp=1e5;");
+    Vofa_Tuning_ApplyPending();
+    Speed_Diff_Pid_GetGains(&kp, &ki, &kd);
+    near_angle(kp, 0.02f);
+    near_angle(ki, 0.05f);
+    near_angle(kd, 0.0005f);
+    near_angle(servo_pid.ki, 0.01f);
+    send_command("stop;");
+    puts("PASS: VOFA differential gains, frame-boundary application, independent tuning and invalid inputs.");
+}
+
 static void start_zebra_stop(void)
 {
     send_command("target=40;");tick(0,0);
@@ -166,6 +324,7 @@ static void reverse_stop_regressions(void)
     status.stop_requested=1;status.zebra_count=0;
     Vofa_Tuning_StopForTrack();CHECK(speed_target==0);
     CHECK(motor_duty[0]==0&&motor_duty[1]==0); /* Other element stops clear PWM. */
+    if (TRACK_ZEBRA_STOP_COUNT == 0) return;
     if(MOTOR_ZEBRA_REVERSE_MS==0||MOTOR_ZEBRA_REVERSE_DUTY==0)
     {
         start_zebra_stop();CHECK(motor_duty[0]==0&&motor_duty[1]==0);
@@ -276,6 +435,9 @@ int main(void)
     near_angle(servo_pid.ki,0.02f);
     near_angle(servo_pid.kd,0.003f);
     send_command("get;");
+    check_track_speed();
+    check_track_differential();
+    check_differential_tuning();
     reverse_stop_regressions();
     puts("PASS: real VOFA commands, actual PIT 50ms parked confirmation, moving/coasting rejection, frame override prevention, no-frame PWM, range/non-finite input, auto/restart and PID commands.");
     return 0;
@@ -291,7 +453,9 @@ int main(void)
                         f'-I{work}', f'-I{demo / "code"}', f'-I{demo / "user/inc"}',
                         str(work / 'manual.c'), str(demo / 'code/vofa_tuning.c'),
                         str(demo / 'user/src/pid.c'), '-o', str(exe)], check=True)
-        subprocess.run([str(exe)], check=True)
+        result = subprocess.run([str(exe)], check=True, text=True, stdout=subprocess.PIPE)
+        print(result.stdout, end='')
+        assert '# DIFF kp=0.020000 ki=0.050000 kd=0.000500' in result.stdout
 
 
 if __name__ == '__main__':

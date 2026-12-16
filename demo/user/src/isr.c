@@ -46,8 +46,8 @@ static volatile uint8 stopped_samples = 0;
 int16 encoder_data_3 = 0;
 int16 encoder_data_4 = 0;
 
-// 一阶低通：新采样权重，范围 (0, 1]；越小越平滑，响应越慢。
-#define SPEED_FILTER_ALPHA (0.3f)
+// 电机编码器低通滤波：新采样的权重为 0~1，调大跟随更快，调小更平滑。
+#define SPEED_FILTER_ALPHA (0.55f)
 static float speed_filtered_l = 0.0f;
 static float speed_filtered_r = 0.0f;
 static uint8 speed_filter_initialized = 0;
@@ -67,6 +67,7 @@ void Motor_SetReverseStop(uint32 duration_ms)
         motors_stopped = 0;
     }
     zebra_stop_waiting = 0;
+    Speed_Diff_Pid_Reset();
     pwm_set_duty(MOTOR1_PWM, 0);
     pwm_set_duty(MOTOR2_PWM, 0);
     gpio_set_level(MOTOR1_DIR, active ? !MOTOR1_FORWARD_DIR_LEVEL : MOTOR1_FORWARD_DIR_LEVEL);
@@ -156,21 +157,26 @@ void PIT_IRQHandler(void)
 
         if (!reverse_stop_active)
         {
+            // 外轮加速、内轮减速，差速限幅保证两轮目标仍为前进。
+            float base_target = speed_target * speed_track_scale;
+            float delta = base_target * speed_track_diff_ratio;
+            float target_left = base_target - delta;
+            float target_right = base_target + delta;
             // 使用滤波速度作为 PID 反馈，原始编码器计数保持不变。
             speed_real = speed_filtered_l;
             // PID更新
             // 目标为零时输出归零，不继续积累积分。
-            speed_pwm = speed_target > 0.0f ? PidLocCtrl(&speed_pid_l, speed_target - speed_real, 0.01f) : 0.0f;
-            // 只考虑一个方向转动
-            pwm_set_duty(MOTOR1_PWM, MAX(speed_pwm, 0));
+            speed_pwm = base_target > 0.0f ? PidLocCtrl(&speed_pid_l, target_left - speed_real, 0.01f) : 0.0f;
+            // 前进方向先设置到位，再更新占空比。
             gpio_set_level(MOTOR1_DIR, MOTOR1_FORWARD_DIR_LEVEL);
+            pwm_set_duty(MOTOR1_PWM, MAX(speed_pwm, 0));
             // 右轮使用独立的滤波速度。
             speed_real = speed_filtered_r;
             // PID更新
-            speed_pwm = speed_target > 0.0f ? PidLocCtrl(&speed_pid_r, speed_target - speed_real, 0.01f) : 0.0f;
-            // 只考虑一个方向转动
-            pwm_set_duty(MOTOR2_PWM, MAX(speed_pwm, 0));
+            speed_pwm = base_target > 0.0f ? PidLocCtrl(&speed_pid_r, target_right - speed_real, 0.01f) : 0.0f;
+            // 前进方向先设置到位，再更新占空比。
             gpio_set_level(MOTOR2_DIR, MOTOR2_FORWARD_DIR_LEVEL);
+            pwm_set_duty(MOTOR2_PWM, MAX(speed_pwm, 0));
         }
         else
         {
