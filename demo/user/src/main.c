@@ -318,12 +318,16 @@ static float apply_steering(float follow_angle)
     return command_angle;
 }
 
-/* Release a timed pulse on the next main-loop tick, even without a new image. */
-static void resume_steering_after_tick(track_ring_state_t previous_state)
+/* 在没有新图像时，也立即执行或结束计时触发的固定打角。 */
+static void apply_steering_after_tick(track_ring_state_t previous_state)
 {
     track_ring_state_t state = TrackElements_Status()->ring_state;
-    if (TRACK_RING_PHOTO_ENABLE && state != previous_state &&
-        (previous_state == TRACK_RING_ENTER || previous_state == TRACK_RING_EXIT))
+    if (!TRACK_RING_PHOTO_ENABLE || state == previous_state)
+        return;
+
+    if (state == TRACK_RING_ENTER || state == TRACK_RING_EXIT)
+        apply_steering(steering_follow_angle);
+    else if (previous_state == TRACK_RING_ENTER || previous_state == TRACK_RING_EXIT)
     {
         Servo_Pid_Init(servo_pid.outmax);
         apply_steering(steering_follow_angle);
@@ -354,10 +358,11 @@ int main(void)
         // CameraStream_Poll(motion_now_us);
         update_track_motion(motion_now_us);
         track_ring_state_t previous_ring_state = TrackElements_Status()->ring_state;
-        TrackElements_Tick(motion_now_us, speed_target > 0.0f);
+        if (!mt9v03x_finish_flag)
+            TrackElements_Tick(motion_now_us, speed_target > 0.0f);
         if (TrackElements_Status()->stop_requested && speed_target > 0.0f)
             Vofa_Tuning_StopForTrack();
-        resume_steering_after_tick(previous_ring_state);
+        apply_steering_after_tick(previous_ring_state);
         if (Vofa_Tuning_TakeServoUpdate())
             apply_steering(steering_initialized ? steering_follow_angle : servo_motor_duty_middle);
 

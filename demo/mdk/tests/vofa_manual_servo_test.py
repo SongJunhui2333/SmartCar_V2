@@ -384,7 +384,7 @@ static void reverse_stop_regressions(void)
 int main(void)
 {
     My_Pid_Init();Servo_Pid_Init(12);Vofa_Tuning_Init();
-    resume_steering_after_tick(TRACK_RING_NORMAL);
+    apply_steering_after_tick(TRACK_RING_NORMAL);
     send_command("servo=105;");CHECK(!servo_writes);
     tick(0,0);CHECK(motor_duty[0]>0&&motor_duty[1]>0);
     send_command("stop;");CHECK(speed_target==0);

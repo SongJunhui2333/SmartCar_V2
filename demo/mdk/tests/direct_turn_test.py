@@ -122,11 +122,13 @@ static void pulse_lifecycle(unsigned side,uint32_t start)
     status.ring_state=TRACK_RING_APPROACH;
     near_angle(command(target),target);
     status.ring_state=TRACK_RING_ENTER;
-    near_angle(command(servo_motor_duty_middle),turn);
+    unsigned start_writes=writes;
+    apply_steering_after_tick(TRACK_RING_APPROACH);
+    CHECK(writes==start_writes+1 && last_duty==(uint32_t)SERVO_MOTOR_DUTY(turn));
     clock_us+=TRACK_RING_PHOTO_ENTRY_TURN_MS*1000u;
     status.ring_state=TRACK_RING_INSIDE;
     unsigned before=writes, resets=pid_resets;
-    resume_steering_after_tick(TRACK_RING_ENTER);
+    apply_steering_after_tick(TRACK_RING_ENTER);
     CHECK(writes==before+1 && pid_resets==resets+1);
     CHECK(last_duty==(uint32_t)SERVO_MOTOR_DUTY(target));
     near_angle(command(target),target);
@@ -134,11 +136,13 @@ static void pulse_lifecycle(unsigned side,uint32_t start)
     clock_us+=TRACK_RING_TIMEOUT_MS*1000u;
     near_angle(command(target),target);
     status.ring_state=TRACK_RING_EXIT;
-    near_angle(command(servo_motor_duty_middle),turn);
+    start_writes=writes;
+    apply_steering_after_tick(TRACK_RING_INSIDE);
+    CHECK(writes==start_writes+1 && last_duty==(uint32_t)SERVO_MOTOR_DUTY(turn));
     clock_us+=TRACK_RING_PHOTO_EXIT_TURN_MS*1000u;
     status.ring_state=TRACK_RING_NORMAL;
     before=writes;
-    resume_steering_after_tick(TRACK_RING_EXIT);
+    apply_steering_after_tick(TRACK_RING_EXIT);
     CHECK(writes==before+1);
     CHECK(last_duty==(uint32_t)SERVO_MOTOR_DUTY(target));
     near_angle(command(target),target);
@@ -147,7 +151,7 @@ static void pulse_lifecycle(unsigned side,uint32_t start)
 int main(void)
 {
     servo_motor_duty_middle=(SERVO_MOTOR_L_MAX+SERVO_MOTOR_R_MAX)/2.0f;
-    resume_steering_after_tick(TRACK_RING_NORMAL);
+    apply_steering_after_tick(TRACK_RING_NORMAL);
 #if TRACK_RING_PHOTO_ENABLE
     pulse_lifecycle(TRACK_SIDE_LEFT,0);pulse_lifecycle(TRACK_SIDE_RIGHT,0);
     pulse_lifecycle(TRACK_SIDE_LEFT,0xffff0000u);pulse_lifecycle(TRACK_SIDE_RIGHT,0xffff0000u);

@@ -59,7 +59,7 @@ void TrackElements_Init(void);
 const track_elements_status_t *TrackElements_Status(void);
 /* 实拍模式出环打角到期，或旧模式引导完成后结束环岛并进入冷却。 */
 void TrackElements_FinishTurn(uint32_t now_us);
-/* 主循环每次轮询调用，推进短时打角计时及旧模式的环岛总超时。 */
+/* 没有新图像时由主循环调用，推进打角、兜底和旧模式总超时。 */
 void TrackElements_Tick(uint32_t now_us, uint8_t running);
 /* 主循环短临界区获取两轮快照后调用，单位为编码器计数/10 ms。 */
 void TrackElements_SetSpeed(float counts_per_10ms);

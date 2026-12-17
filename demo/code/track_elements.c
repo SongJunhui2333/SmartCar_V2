@@ -100,8 +100,7 @@ void TrackElements_SetSpeed(float counts_per_10ms)
     status.speed_counts_10ms = motion_speed;
 }
 
-/* 无图像时也从主循环调用，不在控制中断里等待或格式化输出。 */
-void TrackElements_Tick(uint32_t now_us, uint8_t running)
+static void advance_track_clock(uint32_t now_us, uint8_t running)
 {
     uint32_t dt_us = motion_tick_ready ? (uint32_t)(now_us - motion_last_us) : 0;
     motion_last_us = now_us;
@@ -139,6 +138,7 @@ void TrackElements_Tick(uint32_t now_us, uint8_t running)
                 elapsed_us >= TRACK_RING_PHOTO_ENTRY_TURN_MS * 1000u)
             {
                 status.ring_state = TRACK_RING_INSIDE;
+                stage_started_us = now_us;
                 entry_clear_frames = exit_frames = 0;
             }
             else if (status.ring_state == TRACK_RING_EXIT &&
@@ -389,6 +389,33 @@ static void begin_ring(jump_t entry, uint32_t now_us, uint8_t source)
     ring_started_us = stage_started_us = now_us;
     ring_motion_units = stage_motion_units = 0;
     entry_jump = entry;
+}
+
+static void begin_photo_exit(uint32_t now_us)
+{
+    status.ring_state = TRACK_RING_EXIT;
+    stage_started_us = now_us;
+}
+
+static void check_photo_turn_fallback(uint32_t now_us)
+{
+    if (!TRACK_RING_PHOTO_ENABLE || status.entry_source != 3 || status.zebra_blocked || status.stop_requested)
+        return;
+
+    const uint32_t entry_delay_us = TRACK_RING_PHOTO_ENTRY_FALLBACK_MS * 1000u;
+    const uint32_t exit_delay_us = TRACK_RING_PHOTO_EXIT_FALLBACK_MS * 1000u;
+    uint32_t elapsed_us = (uint32_t)(now_us - stage_started_us);
+    if (status.ring_state == TRACK_RING_APPROACH && entry_delay_us != 0u && elapsed_us >= entry_delay_us)
+        begin_ring(approach_jump, now_us, 3);
+    else if (status.ring_state == TRACK_RING_INSIDE && exit_delay_us != 0u && elapsed_us >= exit_delay_us)
+        begin_photo_exit(now_us);
+}
+
+/* 无图像时也从主循环推进计时。 */
+void TrackElements_Tick(uint32_t now_us, uint8_t running)
+{
+    advance_track_clock(now_us, running);
+    if (running) check_photo_turn_fallback(now_us);
 }
 
 static void observe_entry_geometry(const uint8_t *image, const uint8_t *left, const uint8_t *right,
@@ -725,10 +752,7 @@ static void update_photo_ring(const uint8_t *image, const uint8_t *left, const u
         exit_frames = status.exit_block_reason == '-' ? increment(exit_frames) : 0;
         status.exit_votes = exit_frames;
         if (exit_frames >= TRACK_RING_EXIT_CONFIRM_FRAMES)
-        {
-            status.ring_state = TRACK_RING_EXIT;
-            stage_started_us = now_us;
-        }
+            begin_photo_exit(now_us);
         return;
     }
     jump_t l = photo_preview_side(image, left, right, rows, cols, TRACK_SIDE_LEFT);
@@ -762,7 +786,7 @@ static void update_photo_ring(const uint8_t *image, const uint8_t *left, const u
             status.ring_side = (track_side_t)preview.side;
             status.entry_source = 3;
             approach_jump = preview;
-            approach_started_us = now_us;
+            approach_started_us = stage_started_us = now_us;
             photo_entry_frames = 0;
         }
         return;
@@ -948,7 +972,7 @@ void TrackElements_Process(const uint8_t *image, uint16_t rows, uint16_t cols,
     uint8_t zebra = 0;
     if (!image || !left || !mid || !right || rows < 24 || rows > 255 || cols < 24 || cols > 255)
         return;
-    TrackElements_Tick(now_us, running);
+    advance_track_clock(now_us, running);
     if (!running) return;
     if (!was_running)
     {
@@ -967,5 +991,7 @@ void TrackElements_Process(const uint8_t *image, uint16_t rows, uint16_t cols,
     else if (TRACK_RING_ENABLE && (uint32_t)(now_us - start_us) >= TRACK_STARTUP_US &&
              (!zebra || status.ring_state != TRACK_RING_NORMAL))
         update_ring(image, left, mid, right, rows, cols, now_us);
+    // 先用当前帧判断图像特征和斑马线，再检查计时兜底。
+    check_photo_turn_fallback(now_us);
     /* 不修改任何图像、边线或中线，普通巡线完全使用扫线输出。 */
 }
