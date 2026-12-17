@@ -1,6 +1,9 @@
 #include "img_process.h"
 #include "zf_common_headfile.h"
 
+// TFT180 屏幕显示开关：0 关闭并熄灭背光；1 恢复图像、叠线和环岛状态显示。
+#define SMARTCAR_SCREEN_ENABLE (0)
+
 // 1：仅测试摄像头原始灰度图；0：恢复原有行车程序。
 #define CAMERA_RAW_TEST (0)
 

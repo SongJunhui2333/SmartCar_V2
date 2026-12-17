@@ -3,18 +3,31 @@
 #include "main.h" // 所有引脚信息更改在main.h里改宏
 #include "track_elements.h"
 
+static void init_board(void)
+{
+    clock_init(SYSTEM_CLOCK_600M);
+#if !SMARTCAR_SCREEN_ENABLE
+    // 熄灭背光并保持屏幕复位，避免重启时显示上一次的画面。
+    gpio_init(TFT180_BL_PIN, GPO, GPIO_LOW, GPO_PUSH_PULL);
+    gpio_init(TFT180_RES_PIN, GPO, GPIO_LOW, GPO_PUSH_PULL);
+#endif
+    debug_init();
+    system_delay_ms(300); // 等待主板其他外设上电完成。
+#if SMARTCAR_SCREEN_ENABLE
+    tft180_init();
+#endif
+}
+
 #if CAMERA_RAW_TEST
 
-// 摄像头原始灰度图测试：仅初始化屏幕和摄像头，不启动电机、舵机及速度环。
+// 摄像头原始灰度图测试，不启动电机、舵机及速度环。
+#if SMARTCAR_SCREEN_ENABLE
 static uint8 raw_image[MT9V03X_H][MT9V03X_W];
+#endif
 
 int main(void)
 {
-    clock_init(SYSTEM_CLOCK_600M);
-    debug_init();
-    system_delay_ms(300);
-
-    tft180_init();
+    init_board();
     while (mt9v03x_init())
     {
         system_delay_ms(1000);
@@ -25,9 +38,11 @@ int main(void)
     {
         if (mt9v03x_finish_flag)
         {
+#if SMARTCAR_SCREEN_ENABLE
             // 保留原始灰度值；使用库内不带二值化的显示例程。
             memcpy(raw_image, mt9v03x_image, sizeof(raw_image));
             tft180_displayimage03x(raw_image[0], 125, 100);
+#endif
             mt9v03x_finish_flag = 0;
         }
     }
@@ -49,7 +64,7 @@ int main(void)
 /*
             本例程包含功能：
             1.初始化摄像头并采集图像进行大津法二值化
-            2.初始化屏幕并显示关键信息
+            2.启用屏幕时显示摄像头图像和环岛状态
             3.根据图像中线偏差通过独立 PID 计算舵机打角
             4.运用最基本pid参数和pid算法使电机旋转 (pid参数在pid.c中)
 
@@ -74,9 +89,6 @@ void Init()
 
     // 初始化flash, 储存参数. 一个扇区有8页, 一页可以储存4096字节, 一个参数占4个字节, 因此一页最多只能存64个参数
     flash_init();
-
-    // tft180_set_dir(TFT180_CROSSWISE);                                           // 需要先横屏 不然显示不下
-    tft180_init();
 
     // mt9v03x摄像头初始化
     while (mt9v03x_init())
@@ -114,6 +126,7 @@ uint8_t left_line[MT9V03X_H];
 uint8_t mid_line[MT9V03X_H];
 uint8_t right_line[MT9V03X_H];
 
+#if SMARTCAR_SCREEN_ENABLE
 enum
 {
     TRACK_DISPLAY_WIDTH = 125,
@@ -188,6 +201,7 @@ static void display_ring_state(void)
     last_state = state;
     last_side = side;
 }
+#endif // SMARTCAR_SCREEN_ENABLE
 
 /* 只复制两轮最新 10 ms 编码器快照；短临界区不做图像、浮点运算或输出。 */
 static void update_track_motion(uint32 now_us)
@@ -336,10 +350,7 @@ static void apply_steering_after_tick(track_ring_state_t previous_state)
 
 int main(void)
 {
-    clock_init(SYSTEM_CLOCK_600M); // 不可删除
-    debug_init();                  // 调试端口初始化
-    system_delay_ms(300);          // 等待主板其他外设上电完成
-
+    init_board();
     Init();
     Vofa_Tuning_Init();
     TrackElements_Init();
@@ -428,14 +439,18 @@ int main(void)
             // 回传同一帧前瞻区域的平均误差和左右边线平均列坐标。
             Vofa_Tuning_Publish(mid_err, left_mean, right_mean, tmp_duty);
 
+#if SMARTCAR_SCREEN_ENABLE
             // 在扫线结果上叠加粗红线，使中线偏差的取样范围清晰可见。
             tft180_displayimage03x((uint8_t *)image, TRACK_DISPLAY_WIDTH, TRACK_DISPLAY_HEIGHT);
             display_track_lines();
             display_preview_bounds(preview_start, preview_end);
+#endif
 
             mt9v03x_finish_flag = 0;
         }
+#if SMARTCAR_SCREEN_ENABLE
         display_ring_state();
+#endif
     }
 }
 

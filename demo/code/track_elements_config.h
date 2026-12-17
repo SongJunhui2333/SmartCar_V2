@@ -15,7 +15,7 @@
 
 /* 实拍模式兜底等待时间（毫秒），图像先确认时立即打角。设为 0 可关闭对应的兜底。 */
 #ifndef TRACK_RING_PHOTO_ENTRY_FALLBACK_MS
-#define TRACK_RING_PHOTO_ENTRY_FALLBACK_MS 700u // 从进入 PREVIEW 开始，超时则按预告方向入环
+#define TRACK_RING_PHOTO_ENTRY_FALLBACK_MS 750u // 从进入 PREVIEW 开始，超时则按预告方向入环
 #endif
 #ifndef TRACK_RING_PHOTO_EXIT_FALLBACK_MS
 #define TRACK_RING_PHOTO_EXIT_FALLBACK_MS 750u // 从入环打角结束、进入 INSIDE 开始，超时则同向出环
@@ -164,7 +164,8 @@
 #error "Invalid photo ring configuration"
 #endif
 
-#if TRACK_RING_PHOTO_ENTRY_FALLBACK_MS < 0 || TRACK_RING_PHOTO_ENTRY_FALLBACK_MS >= TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS || \
+#if TRACK_RING_PHOTO_ENTRY_FALLBACK_MS < 0 ||                                                                          \
+    TRACK_RING_PHOTO_ENTRY_FALLBACK_MS >= TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS ||                                      \
     TRACK_RING_PHOTO_EXIT_FALLBACK_MS < 0 || TRACK_RING_PHOTO_EXIT_FALLBACK_MS > 60000u
 #error "Invalid photo ring fallback timing"
 #endif
