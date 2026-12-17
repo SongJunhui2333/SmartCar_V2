@@ -15,10 +15,10 @@
 
 /* 实拍模式兜底等待时间（毫秒），图像先确认时立即打角。设为 0 可关闭对应的兜底。 */
 #ifndef TRACK_RING_PHOTO_ENTRY_FALLBACK_MS
-#define TRACK_RING_PHOTO_ENTRY_FALLBACK_MS 750u // 从进入 PREVIEW 开始，超时则按预告方向入环
+#define TRACK_RING_PHOTO_ENTRY_FALLBACK_MS 650u // 从进入 PREVIEW 开始，超时则按预告方向入环
 #endif
 #ifndef TRACK_RING_PHOTO_EXIT_FALLBACK_MS
-#define TRACK_RING_PHOTO_EXIT_FALLBACK_MS 750u // 从入环打角结束、进入 INSIDE 开始，超时则同向出环
+#define TRACK_RING_PHOTO_EXIT_FALLBACK_MS 650u // 从入环打角结束、进入 INSIDE 开始，超时则同向出环
 #endif
 
 /* 入环和出环确认后固定打角的持续时间（毫秒），按时间计时，与轮速无关。 */

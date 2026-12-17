@@ -32,7 +32,7 @@
 #define MOTOR2_FORWARD_DIR_LEVEL (GPIO_LOW)
 
 // 巡线调速参数：速度单位为编码器计数/10 ms。
-#define MOTOR_SPEED_STRAIGHT_DEFAULT (75u)  // 直道目标速度，VOFA+ 的 target 可在运行时调整
+#define MOTOR_SPEED_STRAIGHT_DEFAULT (82u)  // 直道目标速度，VOFA+ 的 target 可在运行时调整
 #define MOTOR_SPEED_ERROR_DEADBAND_PX (10u) // 中线偏差不超过此值时保持直道速度，单位像素
 #define MOTOR_SPEED_ERROR_FULL_PX (30u)     // 偏差达到此值时用最低弯道速度，单位像素
 #define MOTOR_SPEED_CURVE_PERCENT (70u)     // 最低弯道速度占直道目标的百分比
