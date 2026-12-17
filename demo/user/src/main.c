@@ -137,6 +137,22 @@ static void display_track_lines(void)
     }
 }
 
+static void display_preview_bounds(uint16 start_row, uint16 end_row)
+{
+    const uint16 red = RGB565_RED;
+    const uint16 thickness = 3u;
+    // 显示行 y 对应原图的 floor(y * 原图高度 / 显示高度)。
+    // 将计算范围的两个边界向上取整，结束边界对应的显示行不包含在范围内。
+    uint16 top_y = ((uint32)start_row * TRACK_DISPLAY_HEIGHT + MT9V03X_H - 1u) / MT9V03X_H;
+    uint16 bottom_end_y = ((uint32)end_row * TRACK_DISPLAY_HEIGHT + MT9V03X_H - 1u) / MT9V03X_H;
+    top_y = MIN(top_y, TRACK_DISPLAY_HEIGHT - thickness);
+    uint16 bottom_y = MAX(bottom_end_y, thickness) - thickness;
+
+    // 将一个红色像素扩展为整条色带，每条只设置一次屏幕写入区域。
+    tft180_show_rgb565_image(0, top_y, &red, 1, 1, TRACK_DISPLAY_WIDTH, thickness, 0);
+    tft180_show_rgb565_image(0, bottom_y, &red, 1, 1, TRACK_DISPLAY_WIDTH, thickness, 0);
+}
+
 /* State text occupies the unused rows below the 125x100 camera image. */
 static void display_ring_state(void)
 {
@@ -407,9 +423,10 @@ int main(void)
             // 回传同一帧前瞻区域的平均误差和左右边线平均列坐标。
             Vofa_Tuning_Publish(mid_err, left_mean, right_mean, tmp_duty);
 
-            // 红色边界和青色中线均来自原始扫线，未做环岛补线。
+            // 在扫线结果上叠加粗红线，使中线偏差的取样范围清晰可见。
             tft180_displayimage03x((uint8_t *)image, TRACK_DISPLAY_WIDTH, TRACK_DISPLAY_HEIGHT);
             display_track_lines();
+            display_preview_bounds(preview_start, preview_end);
 
             mt9v03x_finish_flag = 0;
         }

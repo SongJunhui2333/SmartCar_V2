@@ -29,7 +29,7 @@
 #define MOTOR2_FORWARD_DIR_LEVEL (GPIO_LOW)
 
 // 巡线调速参数：速度单位为编码器计数/10 ms。
-#define MOTOR_SPEED_STRAIGHT_DEFAULT (60u)  // 直道目标速度，VOFA+ 的 target 可在运行时调整
+#define MOTOR_SPEED_STRAIGHT_DEFAULT (75u)  // 直道目标速度，VOFA+ 的 target 可在运行时调整
 #define MOTOR_SPEED_ERROR_DEADBAND_PX (10u) // 中线偏差不超过此值时保持直道速度，单位像素
 #define MOTOR_SPEED_ERROR_FULL_PX (30u)     // 偏差达到此值时用最低弯道速度，单位像素
 #define MOTOR_SPEED_CURVE_PERCENT (70u)     // 最低弯道速度占直道目标的百分比
@@ -43,10 +43,10 @@
 
 // 大弯道差速参数。增益默认值可在 VOFA+ 用 diff_kp、diff_ki、diff_kd 临时调整。
 #define MOTOR_SPEED_DIFF_START_PX (20u)    // 偏差超过此像素数才介入，调小会更早介入
-#define MOTOR_SPEED_DIFF_KP (0.050f)       // 比例增益，调大使相同偏差产生更大的差速
+#define MOTOR_SPEED_DIFF_KP (0.100f)       // 比例增益，调大使相同偏差产生更大的差速
 #define MOTOR_SPEED_DIFF_KI (0.005f)       // 积分增益，补偿持续的大弯道偏差
 #define MOTOR_SPEED_DIFF_KD (0.000f)       // 微分增益，偏差回落时提前收小差速
-#define MOTOR_SPEED_DIFF_MAX_PERCENT (30u) // 单轮最多增减基础速度的百分比
+#define MOTOR_SPEED_DIFF_MAX_PERCENT (40u) // 单轮最多增减基础速度的百分比
 
 #if MOTOR_SPEED_DIFF_START_PX < 0 || MOTOR_SPEED_DIFF_START_PX >= MT9V03X_W / 2 || MOTOR_SPEED_DIFF_MAX_PERCENT < 1 || \
     MOTOR_SPEED_DIFF_MAX_PERCENT >= 100
@@ -74,8 +74,8 @@
 
 // 转向前瞻区域：行号从 0 开始，向图像上方前移可增加前瞻。
 // 起始行包含、结束行不包含；保留当前已设置的参考行范围。
-#define SERVO_PREVIEW_START_ROW (MT9V03X_H / 2 + 20)
-#define SERVO_PREVIEW_END_ROW (MT9V03X_H)
+#define SERVO_PREVIEW_START_ROW (MT9V03X_H / 2)
+#define SERVO_PREVIEW_END_ROW (MT9V03X_H - 20)
 
 #if (SERVO_PREVIEW_START_ROW < 0 || SERVO_PREVIEW_END_ROW > MT9V03X_H ||                                               \
      SERVO_PREVIEW_START_ROW >= SERVO_PREVIEW_END_ROW)

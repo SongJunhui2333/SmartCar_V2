@@ -10,22 +10,24 @@
 #endif
 #define TRACK_RING_PHOTO_PREVIEW_FRAMES 2
 #define TRACK_RING_PHOTO_ENTRY_FRAMES 2
-/* Expire a photo preview only after this long without matching visual evidence. */
+/* 进入环岛预告后，连续这么久未识别到匹配的预告或入口特征，就退出预告（毫秒）。 */
 #define TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS 6000u
-/* Fixed-angle command duration in milliseconds, independent of wheel speed. */
-#define TRACK_RING_PHOTO_ENTRY_TURN_MS 550u
-#define TRACK_RING_PHOTO_EXIT_TURN_MS 500u
-/* Exit opening measured from pixels; dimensions scale from 188x120. */
-#define TRACK_RING_PHOTO_EXIT_WHITE_PERCENT 80
-#define TRACK_RING_PHOTO_EXIT_OPEN_ROWS 3
-#define TRACK_RING_PHOTO_EXIT_WIDTH_GAIN_PX 20
+
+/* 入环和出环确认后固定打角的持续时间（毫秒），按时间计时，与轮速无关。 */
+#define TRACK_RING_PHOTO_ENTRY_TURN_MS 550u // 入环打角时间
+#define TRACK_RING_PHOTO_EXIT_TURN_MS 500u  // 出环打角时间
+
+/* 出环白带按二值图像判定，连续行数和宽度差以 188×120 为基准随分辨率缩放。 */
+#define TRACK_RING_PHOTO_EXIT_WHITE_PERCENT 80 // 每行从环岛侧量起的连续白色宽度至少占图像宽度的百分比
+#define TRACK_RING_PHOTO_EXIT_OPEN_ROWS 3      // 符合上述白色宽度条件的最少连续行数
+#define TRACK_RING_PHOTO_EXIT_WIDTH_GAIN_PX 20 // 中部白带平均宽度至少比下方近处车道平均宽度多出的像素数
 
 #define TRACK_RING_ENABLE 1
 #define TRACK_ZEBRA_ENABLE 1
 /* A 阈值保留现场设置；本版 TRACK_RING_REQUIRE_AV=0，A 完全不参与跳变识别。 */
 #define TRACK_JUMP_A_PX 10
 /* V 要求严格大于 20 个横向像素（至少 21）；连续确认后直接进入 CIRCLE。 */
-#define TRACK_JUMP_V_PX 20
+#define TRACK_JUMP_V_PX 10
 #define TRACK_RING_REQUIRE_AV 0
 /* A→V 兼容参数，本版不用此候选等待时间。 */
 #define TRACK_RING_APPROACH_TIMEOUT_MS 1500u

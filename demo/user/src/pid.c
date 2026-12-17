@@ -16,7 +16,7 @@ pid_param_t speed_pid_r; // 电机PID
 
 // 舵机 PID 初始参数：Kp 为角度/像素，Ki 为角度/(像素*秒)，Kd 为角度*秒/像素。
 // 默认保留原有 0.5 倍比例强度，I/D 初始为零，后续独立标定。
-float servo_KP = 0.32f, servo_KI = 0.025f, servo_KD = 0.025f;
+float servo_KP = 0.3f, servo_KI = 0.03f, servo_KD = 0.020f;
 pid_param_t servo_pid;
 static uint8 servo_pid_started = 0;
 
@@ -97,15 +97,13 @@ static float pid_signed_ctrl(pid_param_t *pid, float error, float dt, uint8 use_
         }
         candidate_out = pid->out_p + next_i + pid->out_d;
         // 双向限幅下的条件积分：允许退出饱和，禁止继续向饱和方向累积。
-        if (!((candidate_out > pid->outmax && error > 0.0f) ||
-              (candidate_out < -pid->outmax && error < 0.0f)))
+        if (!((candidate_out > pid->outmax && error > 0.0f) || (candidate_out < -pid->outmax && error < 0.0f)))
         {
             pid->out_i = next_i;
         }
     }
     pid->last_error = error;
-    pid->out =
-        constrain_float(pid->out_p + pid->out_i + pid->out_d, -pid->outmax, pid->outmax);
+    pid->out = constrain_float(pid->out_p + pid->out_i + pid->out_d, -pid->outmax, pid->outmax);
     return pid->out;
 }
 
