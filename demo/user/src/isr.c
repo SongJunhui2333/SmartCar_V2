@@ -40,6 +40,8 @@
 
 volatile int16 encoder_data_1 = 0;
 volatile int16 encoder_data_2 = 0;
+// 两轮实际有符号计数的总和，保留半计数精度；主循环关中断读取。
+volatile int64_t encoder_sum_counts = 0;
 volatile uint8 motors_stopped = 0;
 static volatile uint8 stopped_samples = 0;
 #define MOTOR_STOP_CONFIRM_SAMPLES 5u
@@ -56,6 +58,59 @@ volatile uint8 zebra_stop_waiting;
 static volatile uint32 zebra_stop_started_us;
 static volatile uint8 reverse_stop_active;
 static volatile uint32 reverse_stop_started_us, reverse_stop_duration_us;
+
+typedef struct
+{
+    uint8 reverse;
+    uint8 pwm_active;
+} motor_output_t;
+
+static motor_output_t motor_left_output, motor_right_output;
+
+// 正常速度环仍为位置式 PID。超速时按最新计数直接制动，避免滤波延迟。
+static float motor_speed_control(pid_param_t *pid, float target, float measured, int16 raw_speed)
+{
+    if (target <= 0.0f)
+        return 0.0f;
+
+    float error = target - measured;
+    float overspeed = (float)raw_speed - target;
+    if (MOTOR_SPEED_BRAKE_ENABLE && overspeed > MOTOR_SPEED_BRAKE_START_ERROR)
+    {
+        // 清除累积的正向积分，反打期间不累积 PID；退出时保留最近误差。
+        Pid_Param_Init(pid, pid->kp, pid->ki, pid->kd, pid->imax, pid->outmax);
+        pid->last_error = error;
+        float ratio = constrain_float((overspeed - MOTOR_SPEED_BRAKE_START_ERROR) /
+                                      (float)(MOTOR_SPEED_BRAKE_FULL_ERROR - MOTOR_SPEED_BRAKE_START_ERROR),
+                                      0.0f, 1.0f);
+        return -ratio * MOTOR_SPEED_BRAKE_MAX_DUTY;
+    }
+
+    // 原始速度回到目标附近就解除反打，普通速度环继续闭环控制。
+    return PidLocCtrl(pid, error, 0.01f);
+}
+
+static float motor_apply_speed_pwm(motor_output_t *output, pwm_channel_enum pwm, gpio_pin_enum dir,
+                                   uint8 forward_level, float command)
+{
+    uint8 reverse = command < 0.0f;
+    uint32 duty = (uint32)constrain_float(reverse ? -command : command, 0.0f, PWM_DUTY_MAX);
+    if (duty > 0 && reverse != output->reverse)
+    {
+        // PWM 寄存器在周期边界更新。换向前先保持一个 10 ms 控制周期的零占空比。
+        if (output->pwm_active)
+        {
+            pwm_set_duty(pwm, 0);
+            output->pwm_active = 0;
+            return 0.0f;
+        }
+        gpio_set_level(dir, reverse ? !forward_level : forward_level);
+        output->reverse = reverse;
+    }
+    pwm_set_duty(pwm, duty);
+    output->pwm_active = duty > 0;
+    return (float)duty;
+}
 
 /* Main-loop caller masks interrupts; duration=0 cancels a pending reverse stop. */
 void Motor_SetReverseStop(uint32 duration_ms)
@@ -77,6 +132,9 @@ void Motor_SetReverseStop(uint32 duration_ms)
         pwm_set_duty(MOTOR1_PWM, MOTOR_ZEBRA_REVERSE_DUTY);
         pwm_set_duty(MOTOR2_PWM, MOTOR_ZEBRA_REVERSE_DUTY);
     }
+    // 同步正常速度环的实际输出状态，斑马线制动仍使用原有独立时序。
+    motor_left_output.reverse = motor_right_output.reverse = active;
+    motor_left_output.pwm_active = motor_right_output.pwm_active = active;
     speed_pwm = active ? MOTOR_ZEBRA_REVERSE_DUTY : 0.0f;
     reverse_stop_duration_us = duration_ms * 1000u;
     reverse_stop_started_us = timer_get(GPT_TIM_1);
@@ -123,6 +181,8 @@ void PIT_IRQHandler(void)
         encoder_clear_count(ENCODER_1);                // 清空编码器计数
         encoder_data_2 = -encoder_get_count(ENCODER_2);
         encoder_clear_count(ENCODER_2);
+        // 每个 10 ms 周期都累计，图像处理再慢也不会遗漏中间采样。
+        encoder_sum_counts += (int32)encoder_data_1 + (int32)encoder_data_2;
 
         if (zebra_stop_waiting &&
             (uint32)(timer_get(GPT_TIM_1) - zebra_stop_started_us) >= MOTOR_ZEBRA_FORWARD_MS * 1000u)
@@ -162,21 +222,15 @@ void PIT_IRQHandler(void)
             float delta = base_target * speed_track_diff_ratio;
             float target_left = base_target - delta;
             float target_right = base_target + delta;
-            // 使用滤波速度作为 PID 反馈，原始编码器计数保持不变。
+            // 左右轮独立计算，减速时也能闭环维持弯道差速目标。
             speed_real = speed_filtered_l;
-            // PID更新
-            // 目标为零时输出归零，不继续积累积分。
-            speed_pwm = base_target > 0.0f ? PidLocCtrl(&speed_pid_l, target_left - speed_real, 0.01f) : 0.0f;
-            // 前进方向先设置到位，再更新占空比。
-            gpio_set_level(MOTOR1_DIR, MOTOR1_FORWARD_DIR_LEVEL);
-            pwm_set_duty(MOTOR1_PWM, MAX(speed_pwm, 0));
-            // 右轮使用独立的滤波速度。
+            float command_left = motor_speed_control(&speed_pid_l, target_left, speed_real, encoder_data_1);
+            speed_pwm = motor_apply_speed_pwm(&motor_left_output, MOTOR1_PWM, MOTOR1_DIR,
+                                              MOTOR1_FORWARD_DIR_LEVEL, command_left);
             speed_real = speed_filtered_r;
-            // PID更新
-            speed_pwm = base_target > 0.0f ? PidLocCtrl(&speed_pid_r, target_right - speed_real, 0.01f) : 0.0f;
-            // 前进方向先设置到位，再更新占空比。
-            gpio_set_level(MOTOR2_DIR, MOTOR2_FORWARD_DIR_LEVEL);
-            pwm_set_duty(MOTOR2_PWM, MAX(speed_pwm, 0));
+            float command_right = motor_speed_control(&speed_pid_r, target_right, speed_real, encoder_data_2);
+            speed_pwm = motor_apply_speed_pwm(&motor_right_output, MOTOR2_PWM, MOTOR2_DIR,
+                                              MOTOR2_FORWARD_DIR_LEVEL, command_right);
         }
         else
         {

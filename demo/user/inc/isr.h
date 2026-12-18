@@ -25,6 +25,8 @@
 // ±àÂëÆ÷¶ÁÊı
 extern volatile int16 encoder_data_1;
 extern volatile int16 encoder_data_2;
+/* Signed sum of both wheel counts; read with interrupts masked. */
+extern volatile int64_t encoder_sum_counts;
 /* Set by PIT after five stationary samples with target speed zero. */
 extern volatile uint8 motors_stopped;
 /* Caller holds the interrupt mask or executes in PIT; zero duration cancels. */

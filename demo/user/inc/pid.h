@@ -30,6 +30,8 @@ extern volatile float speed_track_scale;        // 主循环根据中线偏差�
 extern volatile float speed_track_diff_ratio;   // 正值表示左轮减速、右轮加速
 void Speed_Diff_Pid_Update(float error, float dt);
 void Speed_Diff_Pid_Reset(void);
+void Speed_Diff_Pid_PresetIntegral(float ratio);
+void Speed_Diff_Pid_UpdateInside(float error, float dt);
 void Speed_Diff_Pid_GetGains(float *kp, float *ki, float *kd);
 void Speed_Diff_Pid_SetGains(float kp, float ki, float kd);
 
@@ -41,6 +43,7 @@ extern float speed_pwm;                         // 施加在电机上的PWM占�
 extern float servo_KP, servo_KI, servo_KD;
 extern pid_param_t servo_pid;
 void Servo_Pid_Init(float max_offset);
+void Servo_Pid_PresetIntegral(float ratio);
 float Servo_Pid_Ctrl(float error, float dt);
 
 void My_Pid_Init(void);

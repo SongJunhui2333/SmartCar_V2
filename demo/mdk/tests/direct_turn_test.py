@@ -19,7 +19,7 @@ def main():
     helper = source[start:source.index('\nint main(void)', start)]
     board = (demo / 'user/inc/main.h').read_text(encoding='utf-8')
     definitions = '\n'.join(re.search(r'^#define ' + name + r'\b.*$', board, re.M).group(0) for name in (
-        'SERVO_MOTOR_L_MAX', 'SERVO_MOTOR_R_MAX', 'SERVO_MOTOR_FREQ', 'SERVO_MOTOR_DUTY'))
+        'SERVO_MOTOR_L_MAX', 'SERVO_MOTOR_R_MAX', 'SERVO_MOTOR_FREQ', 'SERVO_MOTOR_DUTY', 'SERVO_DIR'))
     harness = r'''
 #include "track_elements.h"
 #include <stdio.h>
@@ -46,9 +46,17 @@ static volatile float speed_target;
 static float servo_motor_duty_middle;
 static uint32_t clock_us,last_duty;
 static unsigned writes;
-static struct { float outmax; } servo_pid;
+static struct { float outmax,out; } servo_pid;
 static unsigned pid_resets;
-static void Servo_Pid_Init(float limit) { servo_pid.outmax=limit; ++pid_resets; }
+static void Servo_Pid_Init(float limit)
+{ servo_pid.outmax=limit; servo_pid.out=0.0f; ++pid_resets; }
+static void Servo_Pid_PresetIntegral(float ratio)
+{ Servo_Pid_Init(servo_pid.outmax); servo_pid.out=ratio*servo_pid.outmax; }
+static float diff_preset;
+static void Speed_Diff_Pid_Reset(void) { diff_preset=0.0f; }
+static void Speed_Diff_Pid_PresetIntegral(float ratio) { diff_preset=ratio; }
+static uint32_t interrupt_global_disable(void) {return 0;}
+static void interrupt_global_enable(uint32_t state) {(void)state;}
 #if VOFA_MANUAL_ENABLE
 static unsigned manual_active;
 static float manual_angle;
@@ -56,6 +64,11 @@ static float Vofa_Tuning_StoppedServoAngle(float center)
 { return manual_active && speed_target==0 ? manual_angle : center; }
 #endif
 const track_elements_status_t *TrackElements_Status(void) {return &status;}
+const track_ring_photo_profile_t *TrackElements_RingProfile(void)
+{
+    static const track_ring_photo_profile_t profiles[] = TRACK_RING_PHOTO_PROFILE_TABLE;
+    return &profiles[status.ring_profile_index];
+}
 static uint32_t timer_get(unsigned timer)
 {uint32_t before=clock_us;CHECK(timer==GPT_TIM_1);clock_us+=100;return before;}
 static void pwm_set_duty(unsigned pin,uint32_t duty)
@@ -81,8 +94,9 @@ static void setup(unsigned side,uint32_t start)
 {
     memset(&status,0,sizeof(status));status.ring_state=TRACK_RING_ENTER;
     status.ring_side=(track_side_t)side;status.turn_count=1;
+    status.entry_source=TRACK_RING_PHOTO_ENABLE?3u:1u;
     speed_target=40;clock_us=start;writes=0;
-    steering_previous_state=TRACK_RING_NORMAL;
+    steering_previous_state=TRACK_RING_NORMAL;last_control_state=TRACK_RING_NORMAL;diff_preset=0.0f;
     steering_blend_active=steering_initialized=steering_turn_count=0;
 }
 #if !TRACK_RING_PHOTO_ENABLE
@@ -113,58 +127,76 @@ static void lifecycle(unsigned side,uint32_t guide_start)
     near_angle(command(servo_motor_duty_middle),servo_motor_duty_middle);
 }
 #else
-static void pulse_lifecycle(unsigned side,uint32_t start)
+static void pulse_lifecycle(unsigned side,uint32_t start,unsigned index)
 {
-    float endpoint=side==TRACK_SIDE_LEFT?SERVO_MOTOR_L_MAX:SERVO_MOTOR_R_MAX;
-    float turn=servo_motor_duty_middle+(endpoint-servo_motor_duty_middle)*TRACK_RING_TURN_PERCENT/100.0f;
-    float target=servo_motor_duty_middle-(turn-servo_motor_duty_middle)/3.0f;
     setup(side,start);
+    status.ring_profile_index=index;
+    const track_ring_photo_profile_t *profile=TrackElements_RingProfile();
+    float endpoint=side==TRACK_SIDE_LEFT?SERVO_MOTOR_L_MAX:SERVO_MOTOR_R_MAX;
+    float turn=servo_motor_duty_middle+(endpoint-servo_motor_duty_middle)*profile->entry_turn_percent/100.0f;
+    float exit_turn=servo_motor_duty_middle+(endpoint-servo_motor_duty_middle)*profile->exit_turn_percent/100.0f;
+    float target=servo_motor_duty_middle-(turn-servo_motor_duty_middle)/3.0f;
+    const float preset=(endpoint-servo_motor_duty_middle)*profile->inside_servo_i_percent/100.0f;
     status.ring_state=TRACK_RING_APPROACH;
     near_angle(command(target),target);
     status.ring_state=TRACK_RING_ENTER;
     unsigned start_writes=writes;
     apply_steering_after_tick(TRACK_RING_APPROACH);
     CHECK(writes==start_writes+1 && last_duty==(uint32_t)SERVO_MOTOR_DUTY(turn));
-    clock_us+=TRACK_RING_PHOTO_ENTRY_TURN_MS*1000u;
+    clock_us+=profile->entry_turn_ms*1000u;
     status.ring_state=TRACK_RING_INSIDE;
     unsigned before=writes, resets=pid_resets;
     apply_steering_after_tick(TRACK_RING_ENTER);
     CHECK(writes==before+1 && pid_resets==resets+1);
-    CHECK(last_duty==(uint32_t)SERVO_MOTOR_DUTY(target));
+    CHECK(last_duty==(uint32_t)SERVO_MOTOR_DUTY(servo_motor_duty_middle+preset));
+    near_angle(diff_preset,(side==TRACK_SIDE_LEFT?1.0f:-1.0f)*profile->inside_diff_i_percent/100.0f);
+
+    /* Servo command already includes the PID integral. No extra fixed bias is added. */
+    near_angle(command(servo_motor_duty_middle+preset),servo_motor_duty_middle+preset);
     near_angle(command(target),target);
     target=servo_motor_duty_middle+(turn-servo_motor_duty_middle)/4.0f;
     clock_us+=TRACK_RING_TIMEOUT_MS*1000u;
     near_angle(command(target),target);
+    near_angle(command(endpoint),endpoint);
+    near_angle(command(servo_motor_duty_middle),servo_motor_duty_middle);
+    near_angle(command(target),target);
     status.ring_state=TRACK_RING_EXIT;
     start_writes=writes;
     apply_steering_after_tick(TRACK_RING_INSIDE);
-    CHECK(writes==start_writes+1 && last_duty==(uint32_t)SERVO_MOTOR_DUTY(turn));
-    clock_us+=TRACK_RING_PHOTO_EXIT_TURN_MS*1000u;
+    CHECK(writes==start_writes+1 && last_duty==(uint32_t)SERVO_MOTOR_DUTY(exit_turn));
+    near_angle(diff_preset,0.0f);
+    near_angle(servo_pid.out,0.0f);
+    clock_us+=profile->exit_turn_ms*1000u;
     status.ring_state=TRACK_RING_NORMAL;
     before=writes;
     apply_steering_after_tick(TRACK_RING_EXIT);
     CHECK(writes==before+1);
-    CHECK(last_duty==(uint32_t)SERVO_MOTOR_DUTY(target));
+    CHECK(last_duty==(uint32_t)SERVO_MOTOR_DUTY(servo_motor_duty_middle));
     near_angle(command(target),target);
 }
 #endif
 int main(void)
 {
     servo_motor_duty_middle=(SERVO_MOTOR_L_MAX+SERVO_MOTOR_R_MAX)/2.0f;
+    Servo_Pid_Init((MAX(SERVO_MOTOR_L_MAX,SERVO_MOTOR_R_MAX)-MIN(SERVO_MOTOR_L_MAX,SERVO_MOTOR_R_MAX))/2.0f);
     apply_steering_after_tick(TRACK_RING_NORMAL);
 #if TRACK_RING_PHOTO_ENABLE
-    pulse_lifecycle(TRACK_SIDE_LEFT,0);pulse_lifecycle(TRACK_SIDE_RIGHT,0);
-    pulse_lifecycle(TRACK_SIDE_LEFT,0xffff0000u);pulse_lifecycle(TRACK_SIDE_RIGHT,0xffff0000u);
+    for (unsigned i=0;i<TRACK_RING_COUNT;++i)
+    {
+        pulse_lifecycle(TRACK_SIDE_LEFT,0,i);pulse_lifecycle(TRACK_SIDE_RIGHT,0,i);
+        pulse_lifecycle(TRACK_SIDE_LEFT,0xffff0000u,i);pulse_lifecycle(TRACK_SIDE_RIGHT,0xffff0000u,i);
+    }
 #else
     lifecycle(TRACK_SIDE_LEFT,3000000u);lifecycle(TRACK_SIDE_RIGHT,3000000u);
     lifecycle(TRACK_SIDE_LEFT,0xffff0000u);lifecycle(TRACK_SIDE_RIGHT,0xffff0000u);
 #endif
     setup(TRACK_SIDE_LEFT,0);command(servo_motor_duty_middle);speed_target=0;
-    near_angle(command(servo_motor_duty_middle-4),servo_motor_duty_middle);
+    near_angle(command(servo_motor_duty_middle-4),servo_motor_duty_middle-4);
+    near_angle(command(servo_motor_duty_middle+3),servo_motor_duty_middle+3);
     speed_target=40;status.ring_state=TRACK_RING_NORMAL;status.turn_count=0;
     near_angle(command(servo_motor_duty_middle-4),servo_motor_duty_middle-4);
     setup(TRACK_SIDE_RIGHT,0);command(servo_motor_duty_middle);status.stop_requested=1;
-    near_angle(command(servo_motor_duty_middle),servo_motor_duty_middle);
+    near_angle(command(servo_motor_duty_middle-4),servo_motor_duty_middle-4);
     setup(TRACK_SIDE_LEFT,0);status.ring_state=TRACK_RING_APPROACH;
     near_angle(command(servo_motor_duty_middle-4),servo_motor_duty_middle-4);
     setup(TRACK_SIDE_LEFT,0);command(servo_motor_duty_middle);
@@ -181,7 +213,7 @@ int main(void)
 #endif
     speed_target=40;status.ring_state=TRACK_RING_NORMAL;
     near_angle(command(servo_motor_duty_middle-4),servo_motor_duty_middle-4);
-    printf("PASS: actual steering, photo mode=%u, timed-pulse release without frames, INSIDE/FOLLOW/STOP, legacy blend, rollover, bounds, endpoints %s.\n",TRACK_RING_PHOTO_ENABLE,REVERSE_ENDPOINTS?"reversed":"normal");
+    printf("PASS: actual steering, photo mode=%u, timed-pulse release without frames, inside integral preset and release, FOLLOW/STOP, legacy blend, rollover, bounds, endpoints %s.\n",TRACK_RING_PHOTO_ENABLE,REVERSE_ENDPOINTS?"reversed":"normal");
     return 0;
 }
 '''

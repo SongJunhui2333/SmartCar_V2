@@ -108,7 +108,7 @@ static void lifecycle(int mirror, int shift, uint32_t start)
     for (int i = 0; i < 3; ++i) frame(-2, mirror, 0, 100000, 1);
     CHECK(TrackElements_Status()->exit_armed);
     CHECK(!TrackElements_Status()->exit_votes);
-    if (TRACK_RING_PHOTO_EXIT_FALLBACK_MS == 0u)
+    if (TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS == 0u)
     {
         /* Without a fallback, photo mode can exceed the legacy travel timeout. */
         now += TRACK_RING_TIMEOUT_MS * 1000u + 1u;
@@ -153,7 +153,7 @@ static void rejection(int mirror)
     CHECK(TrackElements_Status()->ring_state == TRACK_RING_APPROACH);
     for (int i = 0; i < 3; ++i) frame(1, !mirror, 0, 20000, 1);
     CHECK(TrackElements_Status()->ring_state == TRACK_RING_APPROACH);
-    if (TRACK_RING_PHOTO_ENTRY_FALLBACK_MS == 0u)
+    if (TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS == 0u)
     {
         frame(-1, mirror, 0, TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS * 1000u, 1);
         CHECK(TrackElements_Status()->ring_state == TRACK_RING_NORMAL);
@@ -284,24 +284,38 @@ static void preview_expiry(int mirror)
     CHECK(!TrackElements_Status()->turn_count);
 }
 
-static void timed_fallback(int mirror)
+static void encoder_fallback(int mirror)
 {
-    const uint32_t entry_delay = TRACK_RING_PHOTO_ENTRY_FALLBACK_MS * 1000u;
-    const uint32_t exit_delay = TRACK_RING_PHOTO_EXIT_FALLBACK_MS * 1000u;
+    const int64_t entry_sum = (int64_t)TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS * 2;
+    const int64_t exit_sum = (int64_t)TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS * 2;
     const track_side_t side = mirror ? TRACK_SIDE_RIGHT : TRACK_SIDE_LEFT;
-
-    if (entry_delay)
+    /* Use a nonzero, large lifetime total. Each stage must take its own origin. */
+    int64_t total = (int64_t)UINT32_MAX + 10000;
+    TrackElements_SetEncoderTotal(total);
+    begin(mirror, UINT32_MAX - TRACK_STARTUP_US - 60001u);
+    if (entry_sum)
     {
-        /* Make the PREVIEW deadline land after the microsecond clock wraps. */
-        begin(mirror, UINT32_MAX - TRACK_STARTUP_US - 40001u - entry_delay / 2u);
         frame(0, mirror, 0, 20000, 1);
         frame(0, mirror, 0, 20000, 1);
         CHECK(TrackElements_Status()->ring_state == TRACK_RING_APPROACH);
-        uint32_t preview_started = now;
-        frame(0, mirror, 0, entry_delay - 1u, 1);
+
+        /* Even a high reported speed and elapsed time cannot replace actual counts. */
+        TrackElements_SetSpeed(90);
+        now += 1000000u;
+        TrackElements_Tick(now, 1);
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_APPROACH);
+        TrackElements_SetEncoderTotal(total - 20);
+        TrackElements_Tick(now + 1000u, 1);
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_APPROACH);
+
+        /* Reconfirming PREVIEW must preserve its original travel origin. */
+        TrackElements_SetEncoderTotal(total + entry_sum - 1);
+        frame(0, mirror, 0, 20000, 1);
         CHECK(TrackElements_Status()->ring_state == TRACK_RING_APPROACH);
         CHECK(!TrackElements_Status()->turn_count);
-        now = preview_started + entry_delay;
+        total += entry_sum;
+        TrackElements_SetEncoderTotal(total);
+        now += 10000u;
         TrackElements_Tick(now, 1);
         CHECK(TrackElements_Status()->ring_state == TRACK_RING_ENTER);
         CHECK(TrackElements_Status()->ring_side == side);
@@ -309,10 +323,12 @@ static void timed_fallback(int mirror)
     }
     else
     {
-        begin(mirror, 0);
         enter(mirror, 0);
     }
 
+    /* Counts from the timed entry turn do not count toward the exit fallback. */
+    total += exit_sum + 100;
+    TrackElements_SetEncoderTotal(total);
     uint32_t entry_turn_ends = now + TRACK_RING_PHOTO_ENTRY_TURN_MS * 1000u;
     TrackElements_Tick(entry_turn_ends - 1u, 1);
     CHECK(TrackElements_Status()->ring_state == TRACK_RING_ENTER);
@@ -320,17 +336,25 @@ static void timed_fallback(int mirror)
     TrackElements_Tick(now, 1);
     CHECK(TrackElements_Status()->ring_state == TRACK_RING_INSIDE);
 
-    if (exit_delay)
+    if (exit_sum)
     {
-        uint32_t exit_started = now + exit_delay;
-        TrackElements_Tick(exit_started - 1u, 1);
+        now += TRACK_RING_TIMEOUT_MS * 1000u;
+        TrackElements_Tick(now, 1);
         CHECK(TrackElements_Status()->ring_state == TRACK_RING_INSIDE);
         CHECK(!TrackElements_Status()->exit_votes);
-        TrackElements_Tick(exit_started, 1);
+        TrackElements_SetEncoderTotal(total + exit_sum - 1);
+        TrackElements_Tick(now + 10000u, 1);
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_INSIDE);
+        TrackElements_SetEncoderTotal(total - 1);
+        TrackElements_Tick(now + 20000u, 1);
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_INSIDE);
+        TrackElements_SetEncoderTotal(total + exit_sum);
+        now += 30000u;
+        TrackElements_Tick(now, 1);
         CHECK(TrackElements_Status()->ring_state == TRACK_RING_EXIT);
         CHECK(TrackElements_Status()->ring_side == side);
         CHECK(!TrackElements_Status()->exit_votes);
-        uint32_t exit_turn_ends = exit_started + TRACK_RING_PHOTO_EXIT_TURN_MS * 1000u;
+        uint32_t exit_turn_ends = now + TRACK_RING_PHOTO_EXIT_TURN_MS * 1000u;
         TrackElements_Tick(exit_turn_ends - 1u, 1);
         CHECK(TrackElements_Status()->ring_state == TRACK_RING_EXIT);
         TrackElements_Tick(exit_turn_ends, 1);
@@ -339,19 +363,28 @@ static void timed_fallback(int mirror)
     }
     else
     {
+        TrackElements_SetEncoderTotal(total + 1000000);
         TrackElements_Tick(now + TRACK_RING_TIMEOUT_MS * 1000u, 1);
         CHECK(TrackElements_Status()->ring_state == TRACK_RING_INSIDE);
     }
 
-    if (entry_delay)
+    /* Stop cancels a due fallback. Restart uses the new preview's origin. */
+    if (entry_sum)
     {
         begin(mirror, 0);
         frame(0, mirror, 0, 20000, 1);
         frame(0, mirror, 0, 20000, 1);
         CHECK(TrackElements_Status()->ring_state == TRACK_RING_APPROACH);
-        TrackElements_Tick(now + entry_delay, 0);
+        total += exit_sum + entry_sum + 1000000;
+        TrackElements_SetEncoderTotal(total);
+        TrackElements_Tick(now + 10000u, 0);
         CHECK(TrackElements_Status()->ring_state == TRACK_RING_NORMAL);
         CHECK(!TrackElements_Status()->turn_count);
+        begin(mirror, 0);
+        frame(0, mirror, 0, 20000, 1);
+        frame(0, mirror, 0, 20000, 1);
+        TrackElements_Tick(now + 10000u, 1);
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_APPROACH);
     }
 }
 
@@ -429,6 +462,90 @@ static void exit_opening_rejection(int mirror)
     memcpy(photos[2], original, sizeof(original));
 }
 
+/* The selected profile must remain active through EXIT and advance only on completion. */
+static void sequential_profiles(void)
+{
+    static const track_ring_photo_profile_t expected[] = TRACK_RING_PHOTO_PROFILE_TABLE;
+    int64_t total = 0;
+    TrackElements_SetEncoderTotal(total);
+    begin(0, 0);
+    for (unsigned i = 0; i <= TRACK_RING_COUNT + 1u; ++i)
+    {
+        unsigned index = i % TRACK_RING_COUNT;
+        int mirror = i % 2;
+        const track_ring_photo_profile_t *profile = TrackElements_RingProfile();
+        CHECK(TrackElements_Status()->ring_profile_index == index);
+        CHECK(!memcmp(profile, &expected[index], sizeof(*profile)));
+
+        for (unsigned j = 0; j < profile->preview_frames; ++j)
+        {
+            CHECK(TrackElements_Status()->ring_state == TRACK_RING_NORMAL);
+            frame(0, mirror, 0, 20000, 1);
+        }
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_APPROACH);
+        if (profile->entry_fallback_counts)
+        {
+            int64_t entry_sum = (int64_t)profile->entry_fallback_counts * 2;
+            TrackElements_SetEncoderTotal(total + entry_sum - 1);
+            TrackElements_Tick(++now, 1);
+            CHECK(TrackElements_Status()->ring_state == TRACK_RING_APPROACH);
+            total += entry_sum;
+            TrackElements_SetEncoderTotal(total);
+            TrackElements_Tick(++now, 1);
+        }
+        else
+        {
+            for (unsigned j = 0; j < profile->entry_frames; ++j)
+                frame(1, mirror, 0, 20000, 1);
+        }
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_ENTER);
+        CHECK(TrackElements_Status()->ring_profile_index == index);
+        if (i == TRACK_RING_COUNT + 1u)
+        {
+            // Cancel this entry, then verify that stopping and starting resets the index.
+            TrackElements_FinishTurn(now);
+            CHECK(TrackElements_Status()->ring_profile_index == index);
+            frame(-1, mirror, 0, 20000, 0);
+            frame(-1, mirror, 0, 20000, 1);
+            CHECK(TrackElements_Status()->ring_profile_index == 0u);
+            CHECK(!TrackElements_Status()->turn_count);
+            break;
+        }
+        now += profile->entry_turn_ms * 1000u - 1u;
+        TrackElements_Tick(now, 1);
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_ENTER);
+        TrackElements_Tick(++now, 1);
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_INSIDE);
+        if (profile->exit_fallback_counts)
+        {
+            int64_t exit_sum = (int64_t)profile->exit_fallback_counts * 2;
+            TrackElements_SetEncoderTotal(total + exit_sum - 1);
+            TrackElements_Tick(++now, 1);
+            CHECK(TrackElements_Status()->ring_state == TRACK_RING_INSIDE);
+            total += exit_sum;
+            TrackElements_SetEncoderTotal(total);
+            TrackElements_Tick(++now, 1);
+        }
+        else
+        {
+            for (unsigned j = 0; j < profile->entry_clear_frames; ++j)
+                frame(-1, mirror, 0, 20000, 1);
+            for (unsigned j = 0; j < profile->exit_confirm_frames; ++j)
+                frame(2, mirror, 0, 20000, 1);
+        }
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_EXIT);
+        CHECK(TrackElements_Status()->ring_profile_index == index);
+        now += profile->exit_turn_ms * 1000u - 1u;
+        TrackElements_Tick(now, 1);
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_EXIT);
+        TrackElements_Tick(++now, 1);
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_NORMAL);
+        CHECK(TrackElements_Status()->ring_profile_index == (index + 1u) % TRACK_RING_COUNT);
+        for (unsigned j = 0; j < TRACK_EVENT_FRAMES; ++j)
+            frame(-1, mirror, 0, TRACK_RING_COOLDOWN_US + 1u, 1);
+    }
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
@@ -440,18 +557,16 @@ int main(int argc, char **argv)
         lifecycle(mirror, 3, 0);
         rejection(mirror);
         preview_tip_regression(mirror);
-        if (TRACK_RING_PHOTO_ENTRY_FALLBACK_MS == 0u)
-        {
-            slow_approach(mirror, 0);
-            slow_approach(mirror, 0xffffffffu - TRACK_STARTUP_US / 2u);
-            preview_expiry(mirror);
-        }
-        if (TRACK_RING_PHOTO_ENTRY_FALLBACK_MS || TRACK_RING_PHOTO_EXIT_FALLBACK_MS)
-            timed_fallback(mirror);
+        slow_approach(mirror, 0);
+        slow_approach(mirror, 0xffffffffu - TRACK_STARTUP_US / 2u);
+        preview_expiry(mirror);
+        if (TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS || TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS)
+            encoder_fallback(mirror);
         cornerless_exit(mirror);
         exit_opening_rejection(mirror);
     }
+    sequential_profiles();
     dimension_and_noise_bounds();
-    printf("PASS: real photo sequence, mirrored/shifted cornerless exit, wide-band and path rejection, tip-only preview, timed entry/exit and their fallback deadlines, inside following, exit direction, preview timeout, speed-independent durations, rollover and read-only guards; %u sequence frames + 3000 variable-size noise frames.\n", frames);
+    printf("PASS: real photo sequence, mirrored/shifted cornerless exit, wide-band and path rejection, tip-only preview, timed entry/exit and encoder-distance fallbacks, inside following, exit direction, preview timeout, speed-independent durations, sequential profiles, rollover and read-only guards; %u sequence frames + 3000 variable-size noise frames.\n", frames);
     return 0;
 }

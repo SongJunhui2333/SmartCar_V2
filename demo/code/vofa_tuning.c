@@ -55,9 +55,9 @@ int Vofa_Tuning_TakeServoUpdate(void)
     return update;
 }
 
-float Vofa_Tuning_StoppedServoAngle(float center)
+float Vofa_Tuning_StoppedServoAngle(float follow_angle)
 {
-    return manual_servo_enabled && speed_target == 0.0f && motors_stopped ? manual_servo_angle : center;
+    return manual_servo_enabled && speed_target == 0.0f && motors_stopped ? manual_servo_angle : follow_angle;
 }
 
 /* Apply queued gains before the next camera frame's track controllers run. */
@@ -141,13 +141,13 @@ void Vofa_Tuning_StopMotors(void)
     printf("# STOP\n");
 }
 
-/* Zebra finish keeps the target for the configured delay before reversing. */
+/* The latched zebra-related stop request runs the configured reverse-stop sequence. */
 void Vofa_Tuning_StopForTrack(void)
 {
     const track_elements_status_t *elements = TrackElements_Status();
     uint8 started = 1;
     if (!elements->stop_requested || speed_target <= 0.0f) return;
-    if (TRACK_ZEBRA_STOP_COUNT > 0 && elements->zebra_count >= TRACK_ZEBRA_STOP_COUNT)
+    if (elements->zebra_stop_requested)
     {
         uint32 state = interrupt_global_disable();
         started = Motor_StartZebraStop();
@@ -197,7 +197,7 @@ static void process_command(char *line)
     if (!strcmp(name, "elements"))
     {
         const track_elements_status_t *elements = TrackElements_Status();
-        printf("# ELEMENT state=%u side=%u zebra=%u present=%u stop=%u turns=%u last_side=%u turn_ms=%u jump=%u jump_side=%u zebra_blocked=%u transitions=%u exit_votes=%u exit_armed=%u corner=%u guide_valid=%u guide_mid=%u timeouts=%u opening=%u path=%u blocked=%c travel=%lu measured=%.2f entry_source=%u geo_frames=%u geo_side=%u geo_x=%u geo_y=%u geo_reason=%c\n",
+        printf("# ELEMENT state=%u side=%u zebra=%u present=%u stop=%u turns=%u last_side=%u turn_ms=%u jump=%u jump_side=%u zebra_blocked=%u transitions=%u exit_votes=%u exit_armed=%u corner=%u guide_valid=%u guide_mid=%u timeouts=%u opening=%u path=%u blocked=%c travel=%lu measured=%.2f entry_source=%u geo_frames=%u geo_side=%u geo_x=%u geo_y=%u geo_reason=%c ring=%u/%u\n",
                (unsigned)elements->ring_state, (unsigned)elements->ring_side,
                (unsigned)elements->zebra_count, (unsigned)elements->zebra_present,
                (unsigned)elements->stop_requested, (unsigned)elements->turn_count,
@@ -212,7 +212,8 @@ static void process_command(char *line)
                (double)elements->speed_counts_10ms, (unsigned)elements->entry_source,
                (unsigned)elements->entry_geometry_frames, (unsigned)elements->entry_geometry_side,
                (unsigned)elements->entry_geometry_x, (unsigned)elements->entry_geometry_y,
-               (int)elements->entry_geometry_reason);
+               (int)elements->entry_geometry_reason,
+               (unsigned)elements->ring_profile_index + 1u, (unsigned)TRACK_RING_COUNT);
         return;
     }
     if (!strcmp(name, "stop"))

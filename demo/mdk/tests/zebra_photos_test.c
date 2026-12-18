@@ -15,6 +15,7 @@
 } } while (0)
 
 static uint8_t photo[H * W], road[H * W], variant[H * W];
+static uint8_t ring_photos[2][H * W];
 static uint8_t guarded[H * W + 2], left[H + 2], mid[H + 2], right[H + 2];
 static uint8_t saved[H * W], saved_lines[H * 3];
 static uint32_t now;
@@ -69,7 +70,10 @@ static void confirm_stop(const uint8_t *pixels)
         frame(pixels, 1);
         CHECK(TrackElements_Status()->zebra_blocked);
         CHECK(TrackElements_Status()->zebra_count == (i == TRACK_ZEBRA_CONFIRM_FRAMES));
-        CHECK(TrackElements_Status()->stop_requested == (i == TRACK_ZEBRA_CONFIRM_FRAMES));
+        const int stop_now = i == TRACK_ZEBRA_CONFIRM_FRAMES &&
+            !(TRACK_RING_PHOTO_ENABLE && TRACK_ZEBRA_STOP_AFTER_RING);
+        CHECK(TrackElements_Status()->stop_requested == stop_now);
+        CHECK(TrackElements_Status()->zebra_stop_requested == stop_now);
     }
     CHECK(TrackElements_Status()->zebra_present);
 }
@@ -124,10 +128,82 @@ static void confirmation_and_restart(void)
     for (int i = 0; i < 40; ++i) frame(photo, 1);
     CHECK(TrackElements_Status()->zebra_count == 1);
     frame(photo, 0);
-    CHECK(TrackElements_Status()->zebra_count == 1 && TrackElements_Status()->stop_requested);
+    CHECK(TrackElements_Status()->zebra_count == 1);
+    CHECK(TrackElements_Status()->stop_requested == !(TRACK_RING_PHOTO_ENABLE && TRACK_ZEBRA_STOP_AFTER_RING));
     frame(road, 1);
     CHECK(!TrackElements_Status()->zebra_count && !TrackElements_Status()->stop_requested);
     confirm_stop(photo);
+}
+
+static void enter_ring(int mirror, int fallback)
+{
+    for (int image = 0; image < 2; ++image)
+    {
+        if (image && fallback)
+        {
+            TrackElements_SetEncoderTotal((int64_t)TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS * 2);
+            TrackElements_Tick(++now, 1);
+        }
+        else
+        {
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x)
+                    variant[y * W + x] = ring_photos[image][y * W + (mirror ? W - 1 - x : x)];
+            for (int i = 0; i < (image ? TRACK_RING_PHOTO_ENTRY_FRAMES : TRACK_RING_PHOTO_PREVIEW_FRAMES); ++i)
+                frame(variant, 1);
+        }
+        CHECK(TrackElements_Status()->ring_state == (image ? TRACK_RING_ENTER : TRACK_RING_APPROACH));
+        CHECK(!TrackElements_Status()->stop_requested);
+    }
+    CHECK(TrackElements_Status()->ring_side == (mirror ? TRACK_SIDE_RIGHT : TRACK_SIDE_LEFT));
+}
+
+static void after_zebra_ring_stop(void)
+{
+    if (!(TRACK_RING_PHOTO_ENABLE && TRACK_ZEBRA_STOP_AFTER_RING)) return;
+    for (int mirror = 0; mirror < 2; ++mirror)
+    {
+        begin(0, 1);
+        TrackElements_SetEncoderTotal(0);
+        confirm_stop(photo);
+        now += TRACK_STARTUP_US;
+        for (int i = 0; i < TRACK_ZEBRA_CLEAR_FRAMES; ++i) frame(road, 1);
+        CHECK(TrackElements_Status()->zebra_count == 1 && !TrackElements_Status()->stop_requested);
+        enter_ring(mirror, mirror && TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS != 0u);
+        const uint32_t entered = now;
+        TrackElements_Tick(entered + TRACK_RING_PHOTO_ENTRY_TURN_MS * 1000u - 1u, 1);
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_ENTER);
+        CHECK(!TrackElements_Status()->stop_requested);
+        TrackElements_Tick(entered + TRACK_RING_PHOTO_ENTRY_TURN_MS * 1000u, 1);
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_INSIDE);
+        CHECK(TrackElements_Status()->stop_requested && TrackElements_Status()->zebra_stop_requested);
+        TrackElements_Tick(entered + TRACK_RING_PHOTO_ENTRY_TURN_MS * 1000u + 1000u, 0);
+        CHECK(TrackElements_Status()->stop_requested && TrackElements_Status()->zebra_stop_requested);
+
+        /* A fresh run must forget the previous stripe and pending stop. */
+        begin(0, 1);
+        TrackElements_SetEncoderTotal(0);
+        now += TRACK_STARTUP_US;
+        frame(road, 1);
+        CHECK(!TrackElements_Status()->zebra_count);
+        enter_ring(mirror, 0);
+        now += TRACK_RING_PHOTO_ENTRY_TURN_MS * 1000u;
+        TrackElements_Tick(now, 1);
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_INSIDE);
+        CHECK(!TrackElements_Status()->stop_requested);
+        /* A zebra first seen while already inside must arm only a subsequent entry. */
+        confirm_stop(photo);
+        CHECK(TrackElements_Status()->ring_state == TRACK_RING_INSIDE);
+        CHECK(!TrackElements_Status()->stop_requested);
+        TrackElements_FinishTurn(now);
+        now += TRACK_RING_COOLDOWN_US;
+        for (int i = 0; i < TRACK_ZEBRA_CLEAR_FRAMES + TRACK_EVENT_FRAMES; ++i) frame(road, 1);
+        enter_ring(mirror, 0);
+        /* A real camera frame at the entry deadline also triggers the stop. */
+        now += TRACK_RING_PHOTO_ENTRY_TURN_MS * 1000u - 20000u;
+        frame(road, 1);
+        CHECK(TrackElements_Status()->stop_requested && TrackElements_Status()->zebra_stop_requested);
+    }
 }
 
 static void noise_rejection(void)
@@ -172,8 +248,15 @@ int main(int argc, char **argv)
     load_photo(argv[1], photo);
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x) road[y * W + x] = x > 44 && x < 144 ? 255 : 0;
+    for (int i = 0; i < 2; ++i)
+    {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/camera_%d.pgm", argv[2], i + 1);
+        load_photo(path, ring_photos[i]);
+    }
     photo_variants();
     confirmation_and_restart();
+    after_zebra_ring_stop();
     noise_rejection();
     for (int i = 1; i <= 3; ++i)
     {
@@ -182,6 +265,6 @@ int main(int argc, char **argv)
         load_photo(path, variant);
         reject(variant);
     }
-    printf("PASS: real zebra photo, shifted/mirrored frames, cold/warm ROI, damaged stripes, confirmation, first-count stop, restart, noise/ring-photo rejection and read-only bounds; %u frames.\n", frames);
+    printf("PASS: real zebra photo, shifted/mirrored frames, cold/warm ROI, damaged stripes, confirmation, zebra-armed ring-entry stop, restart, noise/ring-photo rejection and read-only bounds; %u frames.\n", frames);
     return 0;
 }

@@ -102,9 +102,9 @@ void Init()
 
     // 电机初始化
     pwm_init(MOTOR1_PWM, 17000, 0);                       // PWM 通道初始化频率 17KHz 占空比初始为 0
-    gpio_init(MOTOR1_DIR, GPO, GPIO_HIGH, GPO_PUSH_PULL); // GPIO 初始化为输出 默认上拉输出高
+    gpio_init(MOTOR1_DIR, GPO, MOTOR1_FORWARD_DIR_LEVEL, GPO_PUSH_PULL); // 按标定的前进方向初始化
     pwm_init(MOTOR2_PWM, 17000, 0);                       // PWM 通道初始化频率 17KHz 占空比初始为 0
-    gpio_init(MOTOR2_DIR, GPO, GPIO_HIGH, GPO_PUSH_PULL); // GPIO 初始化为输出 默认上拉输出高
+    gpio_init(MOTOR2_DIR, GPO, MOTOR2_FORWARD_DIR_LEVEL, GPO_PUSH_PULL); // 按标定的前进方向初始化
 
     // 舵机
     pwm_init(SERVO_MOTOR_PWM, SERVO_MOTOR_FREQ, 0);
@@ -203,29 +203,48 @@ static void display_ring_state(void)
 }
 #endif // SMARTCAR_SCREEN_ENABLE
 
-/* 只复制两轮最新 10 ms 编码器快照；短临界区不做图像、浮点运算或输出。 */
-static void update_track_motion(uint32 now_us)
+/* 在状态判断前复制实际累计计数和最新速度，保证同一 PIT 采样的一致性。 */
+static void update_track_motion(void)
 {
-    static uint32 last_sample_us;
-    if ((uint32)(now_us - last_sample_us) < 10000u)
-        return;
-    last_sample_us = now_us;
     uint32 irq_state = interrupt_global_disable();
     int16 left_count = encoder_data_1;
     int16 right_count = encoder_data_2;
+    int64_t total_counts = encoder_sum_counts;
     interrupt_global_enable(irq_state);
     TrackElements_SetSpeed(((float)left_count + (float)right_count) * 0.5f);
+    TrackElements_SetEncoderTotal(total_counts);
 }
 
-// 基础速度和大弯道差速均使用当前帧的中线偏差，参数在 main.h 的 MOTOR_SPEED_*。
-static void update_track_speed(float mid_error_px, float dt, const track_elements_status_t *elements)
+// 远处仅用于提前减速，双侧同时丢线的行不参与远处偏差计算。
+static float speed_preview_error(const uint8 *left, const uint8 *mid, const uint8 *right)
+{
+    uint32 error_sum = 0;
+    uint16 valid_rows = 0;
+    for (uint16 row = MOTOR_SPEED_PREVIEW_START_ROW; row < MOTOR_SPEED_PREVIEW_END_ROW; ++row)
+    {
+        if (left[row] <= 1 && right[row] >= MT9V03X_W - 2)
+            continue;
+
+        // 逐行取绝对值，避免 S 弯左右偏差相互抵消。
+        int error = MT9V03X_W / 2 - (int)mid[row];
+        error_sum += error < 0 ? -error : error;
+        ++valid_rows;
+    }
+    // 远处完全丢线时，只使用原来的舵机区域偏差调速。
+    return valid_rows ? error_sum / (float)valid_rows : 0.0f;
+}
+
+// 基础速度使用远近两处中较大的偏差；差速仍根据原舵机取样区域计算。
+static void update_track_speed(float mid_error_px, float far_error_px, float dt,
+                               const track_elements_status_t *elements)
 {
     // 斑马线延时前进期间沿用触发前的两轮目标。
     if (elements->stop_requested || speed_target <= 0.0f)
         return;
 
     float error_px = mid_error_px < 0.0f ? -mid_error_px : mid_error_px;
-    float curve_ratio = constrain_float((error_px - MOTOR_SPEED_ERROR_DEADBAND_PX) /
+    float speed_error_px = MAX(error_px, far_error_px);
+    float curve_ratio = constrain_float((speed_error_px - MOTOR_SPEED_ERROR_DEADBAND_PX) /
                                         (float)(MOTOR_SPEED_ERROR_FULL_PX - MOTOR_SPEED_ERROR_DEADBAND_PX),
                                         0.0f, 1.0f);
     float curve_min_scale = MOTOR_SPEED_CURVE_PERCENT / 100.0f;
@@ -234,7 +253,7 @@ static void update_track_speed(float mid_error_px, float dt, const track_element
     float diff_error = 0.0f;
     if (elements->ring_state != TRACK_RING_NORMAL)
     {
-        // 环岛阶段沿用现有限速及舵机控制，两轮同速。
+        // 环岛维持限速；INSIDE 的差速由完整有符号中线偏差控制。
         scale = MIN(scale, MOTOR_SPEED_RING_PERCENT / 100.0f);
     }
     else if (error_px > MOTOR_SPEED_DIFF_START_PX)
@@ -249,13 +268,16 @@ static void update_track_speed(float mid_error_px, float dt, const track_element
     if (speed_target > 0.0f)
     {
         speed_track_scale = scale;
-        Speed_Diff_Pid_Update(diff_error, dt);
+        if (TRACK_RING_PHOTO_ENABLE && elements->ring_state == TRACK_RING_INSIDE)
+            Speed_Diff_Pid_UpdateInside(mid_error_px, dt);
+        else
+            Speed_Diff_Pid_Update(diff_error, dt);
     }
     interrupt_global_enable(irq_state);
 }
 
-/* 入环和出环阶段短时固定打角，环内使用正常巡线角度。
- * Raw track lines remain read-only; stopping/restarting clears transition state. */
+/* 入环和出环阶段短时固定打角，环内使用积分预置后的巡线和差速 PID。
+ * 停车后继续使用图像巡线，保留 PID 状态并退出固定打角。 */
 static track_ring_state_t steering_previous_state = TRACK_RING_NORMAL;
 static uint8 steering_blend_active, steering_initialized, steering_turn_count;
 static uint32 steering_blend_started_us;
@@ -265,6 +287,7 @@ static float apply_steering(float follow_angle)
 {
     const track_elements_status_t *elements = TrackElements_Status();
     track_ring_state_t state = elements->ring_state;
+    uint8 stopping = speed_target <= 0.0f || elements->stop_requested;
     float command_angle = follow_angle;
     uint32 now_us = timer_get(GPT_TIM_1);
     if (!steering_initialized)
@@ -273,16 +296,17 @@ static float apply_steering(float follow_angle)
         steering_follow_angle = servo_motor_duty_middle;
         steering_initialized = 1;
     }
-    if (state != TRACK_RING_ENTER && state != TRACK_RING_EXIT)
+    if (stopping || (state != TRACK_RING_ENTER && state != TRACK_RING_EXIT))
         steering_follow_angle = follow_angle;
     if (TRACK_RING_PHOTO_ENABLE)
         steering_blend_active = 0;
-    if (speed_target <= 0.0f || elements->stop_requested)
+    if (stopping)
     {
         steering_blend_active = 0;
         steering_previous_state = TRACK_RING_NORMAL;
         steering_turn_count = elements->turn_count;
-        command_angle = Vofa_Tuning_StoppedServoAngle(servo_motor_duty_middle);
+        // 电机停车与舵机巡线独立；只有停车后明确开启的手动控制才覆盖巡线角。
+        command_angle = Vofa_Tuning_StoppedServoAngle(follow_angle);
     }
     else
     {
@@ -295,8 +319,14 @@ static float apply_steering(float follow_angle)
         if (state == TRACK_RING_ENTER || state == TRACK_RING_EXIT)
         {
             float endpoint = elements->ring_side == TRACK_SIDE_LEFT ? SERVO_MOTOR_L_MAX : SERVO_MOTOR_R_MAX;
+            uint32 turn_percent = TRACK_RING_TURN_PERCENT;
+            if (TRACK_RING_PHOTO_ENABLE && elements->entry_source == 3)
+            {
+                const track_ring_photo_profile_t *profile = TrackElements_RingProfile();
+                turn_percent = state == TRACK_RING_ENTER ? profile->entry_turn_percent : profile->exit_turn_percent;
+            }
             command_angle =
-                servo_motor_duty_middle + (endpoint - servo_motor_duty_middle) * TRACK_RING_TURN_PERCENT / 100.0f;
+                servo_motor_duty_middle + (endpoint - servo_motor_duty_middle) * turn_percent / 100.0f;
             steering_blend_active = 0;
         }
         else
@@ -332,19 +362,73 @@ static float apply_steering(float follow_angle)
     return command_angle;
 }
 
+// 图像帧与无图像 Tick 共用同一状态记录，确保每次入环只预置一次积分。
+static track_ring_state_t last_control_state = TRACK_RING_NORMAL;
+
+static void update_ring_control_state(const track_elements_status_t *elements)
+{
+    uint32 irq_state = interrupt_global_disable();
+    track_ring_state_t state = elements->ring_state;
+    if (speed_target <= 0.0f || elements->stop_requested)
+    {
+        // 停车时结束固定打角，下一帧到来前保持实际输出角度。
+        if (last_control_state == TRACK_RING_ENTER || last_control_state == TRACK_RING_EXIT)
+            steering_follow_angle = steering_last_angle;
+
+        // 斑马线后的入环刚打角完成便触发停车，舵机仍需按入环方向预置积分。
+        // 元素识别可能已清除环岛状态，最近的入环方向和本环岛参数仍然有效。
+        if (TRACK_RING_PHOTO_ENABLE && last_control_state == TRACK_RING_ENTER &&
+            elements->zebra_stop_requested && elements->last_turn_side != TRACK_SIDE_NONE)
+        {
+            float direction = elements->last_turn_side == TRACK_SIDE_LEFT ? 1.0f : -1.0f;
+            const track_ring_photo_profile_t *profile = TrackElements_RingProfile();
+            Servo_Pid_PresetIntegral(direction * profile->inside_servo_i_percent / 100.0f);
+        }
+        // 保留舵机积分与巡线历史，电机的差速由原停车流程清理。
+        last_control_state = TRACK_RING_NORMAL;
+    }
+    else if (state != last_control_state)
+    {
+        if (TRACK_RING_PHOTO_ENABLE && state == TRACK_RING_INSIDE &&
+            elements->ring_side != TRACK_SIDE_NONE)
+        {
+            float direction = elements->ring_side == TRACK_SIDE_LEFT ? 1.0f : -1.0f;
+            const track_ring_photo_profile_t *profile = TrackElements_RingProfile();
+            Servo_Pid_PresetIntegral(direction * profile->inside_servo_i_percent / 100.0f);
+            Speed_Diff_Pid_PresetIntegral(direction * profile->inside_diff_i_percent / 100.0f);
+        }
+        else if (state >= TRACK_RING_ENTER || last_control_state >= TRACK_RING_ENTER)
+        {
+            Servo_Pid_Init(servo_pid.outmax);
+            if (last_control_state == TRACK_RING_INSIDE)
+            {
+                Speed_Diff_Pid_Reset();
+                steering_follow_angle = servo_motor_duty_middle;
+            }
+        }
+        last_control_state = state;
+    }
+    interrupt_global_enable(irq_state);
+}
+
 /* 在没有新图像时，也立即执行或结束计时触发的固定打角。 */
 static void apply_steering_after_tick(track_ring_state_t previous_state)
 {
-    track_ring_state_t state = TrackElements_Status()->ring_state;
-    if (!TRACK_RING_PHOTO_ENABLE || state == previous_state)
+    const track_elements_status_t *elements = TrackElements_Status();
+    track_ring_state_t state = elements->ring_state;
+    update_ring_control_state(elements);
+    // 停车后等待下一帧图像继续巡线，避免无图像时改变当前舵机角度。
+    if (speed_target <= 0.0f || elements->stop_requested || !TRACK_RING_PHOTO_ENABLE || state == previous_state)
         return;
 
     if (state == TRACK_RING_ENTER || state == TRACK_RING_EXIT)
         apply_steering(steering_follow_angle);
     else if (previous_state == TRACK_RING_ENTER || previous_state == TRACK_RING_EXIT)
     {
-        Servo_Pid_Init(servo_pid.outmax);
-        apply_steering(steering_follow_angle);
+        if (state == TRACK_RING_INSIDE)
+            apply_steering(servo_motor_duty_middle - servo_pid.out * SERVO_DIR);
+        else
+            apply_steering(steering_follow_angle);
     }
 }
 
@@ -358,7 +442,6 @@ int main(void)
     interrupt_global_enable(0);
 
     uint32 servo_last_time_us = timer_get(GPT_TIM_1);
-    track_ring_state_t last_control_state = TRACK_RING_NORMAL;
 
     uart_init(UART_4, 115200, UART4_TX_C16, UART4_RX_C17); // 初始化串口1，波特率115200
 
@@ -367,10 +450,12 @@ int main(void)
         Vofa_Tuning_Poll();
         uint32 motion_now_us = timer_get(GPT_TIM_1);
         // CameraStream_Poll(motion_now_us);
-        update_track_motion(motion_now_us);
         track_ring_state_t previous_ring_state = TrackElements_Status()->ring_state;
         if (!mt9v03x_finish_flag)
+        {
+            update_track_motion();
             TrackElements_Tick(motion_now_us, speed_target > 0.0f);
+        }
         if (TrackElements_Status()->stop_requested && speed_target > 0.0f)
             Vofa_Tuning_StopForTrack();
         apply_steering_after_tick(previous_ring_state);
@@ -393,6 +478,7 @@ int main(void)
             // 此时像素已为 0/255；扫线固定按 128 区分黑白，不复用原始灰度阈值。
             auxiliary_process((uint8_t *)image, MT9V03X_H, MT9V03X_W, 128, left_line, mid_line, right_line);
             // 元素识别只读图像及三条线；逐帧运行环内、出口保持和支路引导。
+            update_track_motion();
             TrackElements_Process(image[0], MT9V03X_H, MT9V03X_W, left_line, mid_line, right_line, timer_get(GPT_TIM_1),
                                   speed_target > 0.0f);
             const track_elements_status_t *elements = TrackElements_Status();
@@ -418,22 +504,17 @@ int main(void)
             servo_last_time_us = servo_now_us;
             float mid_err = (MT9V03X_W / 2) - mid_sum / (float)preview_rows;
             Vofa_Tuning_ApplyPending();
-            update_track_speed(mid_err, servo_dt, elements);
+            update_ring_control_state(elements);
+            float far_error = speed_preview_error(left_line, mid_line, right_line);
+            update_track_speed(mid_err, far_error, servo_dt, elements);
             if (elements->ring_state == TRACK_RING_GUIDE)
                 mid_err = (MT9V03X_W / 2) - (float)elements->exit_guide_mid;
             float left_mean = left_sum / (float)preview_rows;
             float right_mean = right_sum / (float)preview_rows;
-            if (elements->ring_state != last_control_state)
-            {
-                // CHECK 与普通巡线使用同一控制器，不能因普通 A 候选清掉 I/D。
-                if (elements->ring_state >= TRACK_RING_ENTER || last_control_state >= TRACK_RING_ENTER)
-                    Servo_Pid_Init(servo_pid.outmax);
-                last_control_state = elements->ring_state;
-            }
-            // 固定打角期间不积累巡线 PID 状态，避免退出时的积分/微分突跳。
-            float servo_offset = elements->ring_state == TRACK_RING_ENTER || elements->ring_state == TRACK_RING_EXIT
-                                     ? 0.0f
-                                     : Servo_Pid_Ctrl(mid_err, servo_dt);
+            // 行驶中的固定打角暂停巡线 PID；制动和停车后的每一帧继续计算中线偏差。
+            uint8 fixed_turn = speed_target > 0.0f && !elements->stop_requested &&
+                               (elements->ring_state == TRACK_RING_ENTER || elements->ring_state == TRACK_RING_EXIT);
+            float servo_offset = fixed_turn ? 0.0f : Servo_Pid_Ctrl(mid_err, servo_dt);
             float tmp_duty = servo_motor_duty_middle - servo_offset * SERVO_DIR;
             tmp_duty = apply_steering(tmp_duty);
             // 回传同一帧前瞻区域的平均误差和左右边线平均列坐标。

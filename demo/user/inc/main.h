@@ -32,7 +32,7 @@
 #define MOTOR2_FORWARD_DIR_LEVEL (GPIO_LOW)
 
 // 巡线调速参数：速度单位为编码器计数/10 ms。
-#define MOTOR_SPEED_STRAIGHT_DEFAULT (82u)  // 直道目标速度，VOFA+ 的 target 可在运行时调整
+#define MOTOR_SPEED_STRAIGHT_DEFAULT (90u)  // 直道目标速度，VOFA+ 的 target 可在运行时调整
 #define MOTOR_SPEED_ERROR_DEADBAND_PX (10u) // 中线偏差不超过此值时保持直道速度，单位像素
 #define MOTOR_SPEED_ERROR_FULL_PX (30u)     // 偏差达到此值时用最低弯道速度，单位像素
 #define MOTOR_SPEED_CURVE_PERCENT (70u)     // 最低弯道速度占直道目标的百分比
@@ -42,6 +42,27 @@
     MOTOR_SPEED_ERROR_FULL_PX <= MOTOR_SPEED_ERROR_DEADBAND_PX || MOTOR_SPEED_CURVE_PERCENT < 1 ||                     \
     MOTOR_SPEED_CURVE_PERCENT > 100 || MOTOR_SPEED_RING_PERCENT < 1 || MOTOR_SPEED_RING_PERCENT > 100
 #error "Invalid track speed configuration"
+#endif
+
+// 减速前瞻：在舵机取样区域上方提前观察弯道，行号从 0 开始。
+#define MOTOR_SPEED_PREVIEW_START_ROW (30) // 起始行包含
+#define MOTOR_SPEED_PREVIEW_END_ROW (50)   // 结束行不包含
+
+#if MOTOR_SPEED_PREVIEW_START_ROW < IMG_TRACK_FIRST_ROW(MT9V03X_H) || MOTOR_SPEED_PREVIEW_END_ROW > MT9V03X_H ||       \
+    MOTOR_SPEED_PREVIEW_START_ROW >= MOTOR_SPEED_PREVIEW_END_ROW
+#error "Invalid motor speed preview row range"
+#endif
+
+// 正常行驶采用原 PID，超速较大时立即切换为主动反向制动。速度单位：编码器计数/10 ms。
+#define MOTOR_SPEED_BRAKE_ENABLE (1)        // 1：开启行驶中主动制动；0：恢复原速度 PID
+#define MOTOR_SPEED_BRAKE_START_ERROR (10u) // 实际速度超过目标多少才反打
+#define MOTOR_SPEED_BRAKE_FULL_ERROR (20u)  // 达到最大反向 PWM 所需的超速量
+#define MOTOR_SPEED_BRAKE_MAX_DUTY (7000u)  // 最大反向制动占空比，3000=30%；按实车逐渐调节
+
+#if MOTOR_SPEED_BRAKE_ENABLE < 0 || MOTOR_SPEED_BRAKE_ENABLE > 1 || MOTOR_SPEED_BRAKE_START_ERROR < 0 ||               \
+    MOTOR_SPEED_BRAKE_FULL_ERROR <= MOTOR_SPEED_BRAKE_START_ERROR || MOTOR_SPEED_BRAKE_MAX_DUTY < 0 ||                 \
+    MOTOR_SPEED_BRAKE_MAX_DUTY > PWM_DUTY_MAX
+#error "Invalid driving brake configuration"
 #endif
 
 // 大弯道差速参数。增益默认值可在 VOFA+ 用 diff_kp、diff_ki、diff_kd 临时调整。
@@ -56,11 +77,11 @@
 #error "Invalid differential speed configuration"
 #endif
 
-// Keep the current target speed for this many milliseconds before reversing.
-#define MOTOR_ZEBRA_FORWARD_MS (100u)
+// 停车请求发出后额外前进的时间（ms）；0 表示入环打角结束即反转。
+#define MOTOR_ZEBRA_FORWARD_MS (200u)
 // Reverse duration in milliseconds; zero skips the reverse stage.
-#define MOTOR_ZEBRA_REVERSE_MS (100u)
-#define MOTOR_ZEBRA_REVERSE_DUTY (3000u) // PWM_DUTY_MAX=10000，1000 为 10%
+#define MOTOR_ZEBRA_REVERSE_MS (400u)
+#define MOTOR_ZEBRA_REVERSE_DUTY (5000u) // PWM_DUTY_MAX=10000，1000 为 10%
 
 // Keep the duration within half of the 32-bit microsecond timer range.
 #if MOTOR_ZEBRA_FORWARD_MS < 0 || MOTOR_ZEBRA_FORWARD_MS > 2147483u || MOTOR_ZEBRA_REVERSE_MS < 0 ||                   \

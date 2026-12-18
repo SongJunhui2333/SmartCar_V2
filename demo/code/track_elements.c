@@ -16,6 +16,14 @@ typedef struct
 } jump_t;
 
 static track_elements_status_t status;
+static const track_ring_photo_profile_t ring_profiles[] = TRACK_RING_PHOTO_PROFILE_TABLE;
+_Static_assert(TRACK_RING_COUNT <= sizeof(ring_profiles) / sizeof(ring_profiles[0]),
+               "TRACK_RING_COUNT exceeds configured ring profiles");
+
+const track_ring_photo_profile_t *TrackElements_RingProfile(void)
+{
+    return &ring_profiles[status.ring_profile_index];
+}
 static uint8_t was_running, cooldown_active, ring_armed, ring_clear_frames;
 static uint32_t start_us, cooldown_start_us, ring_started_us, stage_started_us;
 static uint8_t entry_clear_frames, exit_frames, recover_frames;
@@ -27,9 +35,12 @@ static uint32_t motion_half_speed = TRACK_RING_REFERENCE_SPEED * 2u;
 /* 半计数速度 × 微秒；用整数累积，避免长时间浮点累加和门限舍入。 */
 static uint64_t ring_motion_units, stage_motion_units;
 static uint32_t motion_last_us;
+// 两轮实际累计计数之和；每次进入 PREVIEW 或 INSIDE 时单独记录起点。
+static int64_t encoder_total_counts, photo_stage_start_counts;
 static uint8_t motion_tick_ready;
 static uint8_t candidate_key, candidate_frames, stable_key;
 static uint8_t zebra_seen_frames, zebra_clear_frames;
+static uint8_t ring_stop_pending; // 达到斑马线次数后，本次入环完成时停车
 static uint32_t zebra_last_us;
 static uint8_t photo_preview_frames, photo_entry_frames;
 static jump_t photo_preview, photo_entry;
@@ -44,6 +55,7 @@ static void reset_ring(void)
 {
     status.ring_state = TRACK_RING_NORMAL;
     status.ring_side = TRACK_SIDE_NONE;
+    ring_stop_pending = 0;
     candidate_key = candidate_frames = stable_key = ring_clear_frames = 0;
     entry_clear_frames = exit_frames = recover_frames = 0;
     status.exit_votes = status.exit_armed = status.exit_corner_row = status.exit_guide_valid = 0;
@@ -55,6 +67,7 @@ static void reset_ring(void)
     status.exit_block_reason = '-';
     status.ring_travel_counts = 0;
     ring_motion_units = stage_motion_units = 0;
+    photo_stage_start_counts = encoder_total_counts;
     memset(&entry_jump, 0, sizeof(entry_jump));
     memset(&approach_jump, 0, sizeof(approach_jump));
     memset(&candidate_jump, 0, sizeof(candidate_jump));
@@ -87,6 +100,12 @@ const track_elements_status_t *TrackElements_Status(void)
 void TrackElements_FinishTurn(uint32_t now_us)
 {
     if (status.ring_state == TRACK_RING_NORMAL) return;
+    // 只有完整出环才消耗一组参数；预告超时、误入环取消、停车均不推进。
+    if (TRACK_RING_PHOTO_ENABLE && status.entry_source == 3 &&
+        status.ring_state == TRACK_RING_EXIT && !status.stop_requested)
+    {
+        status.ring_profile_index = (uint8_t)((status.ring_profile_index + 1u) % TRACK_RING_COUNT);
+    }
     reset_ring();
     ring_armed = 0;
     cooldown_active = 1;
@@ -100,13 +119,19 @@ void TrackElements_SetSpeed(float counts_per_10ms)
     status.speed_counts_10ms = motion_speed;
 }
 
+void TrackElements_SetEncoderTotal(int64_t sum_counts)
+{
+    encoder_total_counts = sum_counts;
+}
+
 static void advance_track_clock(uint32_t now_us, uint8_t running)
 {
     uint32_t dt_us = motion_tick_ready ? (uint32_t)(now_us - motion_last_us) : 0;
     motion_last_us = now_us;
     motion_tick_ready = 1;
+    const track_ring_photo_profile_t *profile = TrackElements_RingProfile();
     uint32_t approach_timeout_ms = TRACK_RING_PHOTO_ENABLE && status.entry_source == 3 ?
-        TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS : TRACK_RING_APPROACH_TIMEOUT_MS;
+        profile->approach_timeout_ms : TRACK_RING_APPROACH_TIMEOUT_MS;
     if (!running)
     {
         was_running = 0;
@@ -135,14 +160,21 @@ static void advance_track_clock(uint32_t now_us, uint8_t running)
         {
             uint32_t elapsed_us = (uint32_t)(now_us - stage_started_us);
             if (status.ring_state == TRACK_RING_ENTER &&
-                elapsed_us >= TRACK_RING_PHOTO_ENTRY_TURN_MS * 1000u)
+                elapsed_us >= profile->entry_turn_ms * 1000u)
             {
                 status.ring_state = TRACK_RING_INSIDE;
                 stage_started_us = now_us;
+                photo_stage_start_counts = encoder_total_counts;
                 entry_clear_frames = exit_frames = 0;
+                if (ring_stop_pending)
+                {
+                    // ENTER 固定打角已经完成，此时才触发反向停车。
+                    status.zebra_stop_requested = status.stop_requested = 1;
+                    ring_stop_pending = 0;
+                }
             }
             else if (status.ring_state == TRACK_RING_EXIT &&
-                     elapsed_us >= TRACK_RING_PHOTO_EXIT_TURN_MS * 1000u)
+                     elapsed_us >= profile->exit_turn_ms * 1000u)
             {
                 TrackElements_FinishTurn(now_us);
             }
@@ -198,8 +230,9 @@ static uint8_t update_zebra(const uint8_t *image, const uint8_t *mid, uint16_t r
             {
                 status.zebra_count = increment(status.zebra_count);
                 zebra_last_us = now_us;
-                if (TRACK_ZEBRA_STOP_COUNT > 0 && status.zebra_count >= TRACK_ZEBRA_STOP_COUNT)
-                    status.stop_requested = 1;
+                if (TRACK_ZEBRA_STOP_COUNT > 0 && status.zebra_count >= TRACK_ZEBRA_STOP_COUNT &&
+                    !(TRACK_RING_PHOTO_ENABLE && TRACK_ZEBRA_STOP_AFTER_RING))
+                    status.zebra_stop_requested = status.stop_requested = 1;
             }
         }
     }
@@ -380,6 +413,9 @@ static jump_t find_entry_geometry(const uint8_t *image, const uint8_t *left, con
 static void begin_ring(jump_t entry, uint32_t now_us, uint8_t source)
 {
     status.ring_state = TRACK_RING_ENTER;
+    // 只在斑马线之后新进入的环岛生效，已在环内时识别斑马线需等待下一次入环。
+    ring_stop_pending = TRACK_RING_PHOTO_ENABLE && TRACK_ZEBRA_STOP_AFTER_RING && source == 3 &&
+        TRACK_ZEBRA_STOP_COUNT > 0 && status.zebra_count >= TRACK_ZEBRA_STOP_COUNT;
     status.ring_side = (track_side_t)entry.side;
     status.last_turn_side = (track_side_t)entry.side;
     status.turn_count = increment(status.turn_count);
@@ -402,12 +438,14 @@ static void check_photo_turn_fallback(uint32_t now_us)
     if (!TRACK_RING_PHOTO_ENABLE || status.entry_source != 3 || status.zebra_blocked || status.stop_requested)
         return;
 
-    const uint32_t entry_delay_us = TRACK_RING_PHOTO_ENTRY_FALLBACK_MS * 1000u;
-    const uint32_t exit_delay_us = TRACK_RING_PHOTO_EXIT_FALLBACK_MS * 1000u;
-    uint32_t elapsed_us = (uint32_t)(now_us - stage_started_us);
-    if (status.ring_state == TRACK_RING_APPROACH && entry_delay_us != 0u && elapsed_us >= entry_delay_us)
+    const track_ring_photo_profile_t *profile = TrackElements_RingProfile();
+    // 实际两轮净前进行程的平均值。反转会扣减计数，静止不会触发兜底。
+    int64_t traveled_sum = encoder_total_counts - photo_stage_start_counts;
+    if (status.ring_state == TRACK_RING_APPROACH && profile->entry_fallback_counts != 0u &&
+        traveled_sum >= (int64_t)profile->entry_fallback_counts * 2)
         begin_ring(approach_jump, now_us, 3);
-    else if (status.ring_state == TRACK_RING_INSIDE && exit_delay_us != 0u && elapsed_us >= exit_delay_us)
+    else if (status.ring_state == TRACK_RING_INSIDE && profile->exit_fallback_counts != 0u &&
+             traveled_sum >= (int64_t)profile->exit_fallback_counts * 2)
         begin_photo_exit(now_us);
 }
 
@@ -669,12 +707,13 @@ static uint16_t photo_open_width(const uint8_t *image, int row, uint16_t cols, u
  * Measure this region directly so a local boundary apex can move out of view. */
 static uint8_t photo_exit(const uint8_t *image, uint16_t rows, uint16_t cols, uint8_t side)
 {
+    const track_ring_photo_profile_t *profile = TrackElements_RingProfile();
     int run = 0, run_width = 0, best_run = 0, band_width = 0, band_bottom = 0;
-    int required_rows = scaled_tolerance(TRACK_RING_PHOTO_EXIT_OPEN_ROWS, rows, 120u);
+    int required_rows = scaled_tolerance(profile->exit_open_rows, rows, 120u);
     for (int y = rows / 3; y <= rows * 2 / 3; ++y)
     {
         int width = photo_open_width(image, y, cols, side);
-        if (width * 100 >= cols * TRACK_RING_PHOTO_EXIT_WHITE_PERCENT)
+        if (width * 100 >= cols * (int)profile->exit_white_percent)
         {
             ++run;
             run_width += width;
@@ -705,7 +744,7 @@ static uint8_t photo_exit(const uint8_t *image, uint16_t rows, uint16_t cols, ui
         }
     }
     if (bounded_rows * 100 < (lower_bottom - lower_top + 1) * 80) return 0;
-    int required_gain = scaled_tolerance(TRACK_RING_PHOTO_EXIT_WIDTH_GAIN_PX, cols, 188u);
+    int required_gain = scaled_tolerance(profile->exit_width_gain_px, cols, 188u);
     if (band_width - total_width / bounded_rows < required_gain) return 0;
 
     /* Two columns inside the exit route must connect the band to the near road. */
@@ -728,6 +767,7 @@ static uint8_t photo_exit(const uint8_t *image, uint16_t rows, uint16_t cols, ui
 static void update_photo_ring(const uint8_t *image, const uint8_t *left, const uint8_t *mid,
                               const uint8_t *right, uint16_t rows, uint16_t cols, uint32_t now_us)
 {
+    const track_ring_photo_profile_t *profile = TrackElements_RingProfile();
     /* Timed entry/exit transitions run in Tick, including between camera frames. */
     if (status.ring_state == TRACK_RING_ENTER || status.ring_state == TRACK_RING_EXIT)
         return;
@@ -740,7 +780,7 @@ static void update_photo_ring(const uint8_t *image, const uint8_t *left, const u
         uint8_t exit_seen = photo_exit(image, rows, cols, side);
         jump_t entrance = photo_entry_side(image, inner, outer, rows, cols, side);
         entry_clear_frames = !entrance.type && !status.zebra_blocked ? increment(entry_clear_frames) : 0;
-        if (entry_clear_frames >= TRACK_RING_ENTRY_CLEAR_FRAMES) status.exit_armed = 1;
+        if (entry_clear_frames >= profile->entry_clear_frames) status.exit_armed = 1;
         status.exit_corner_row = 0;
         status.exit_path_valid = valid;
         status.exit_opening = exit_seen ? 4u : 0u;
@@ -751,7 +791,7 @@ static void update_photo_ring(const uint8_t *image, const uint8_t *left, const u
         else if (!exit_seen) status.exit_block_reason = 'O';
         exit_frames = status.exit_block_reason == '-' ? increment(exit_frames) : 0;
         status.exit_votes = exit_frames;
-        if (exit_frames >= TRACK_RING_EXIT_CONFIRM_FRAMES)
+        if (exit_frames >= profile->exit_confirm_frames)
             begin_photo_exit(now_us);
         return;
     }
@@ -780,13 +820,14 @@ static void update_photo_ring(const uint8_t *image, const uint8_t *left, const u
     {
         photo_preview_frames = photo_track(preview, &photo_preview, photo_preview_frames, rows, cols);
         status.entry_geometry_frames = photo_preview_frames;
-        if (photo_preview_frames >= TRACK_RING_PHOTO_PREVIEW_FRAMES)
+        if (photo_preview_frames >= profile->preview_frames)
         {
             status.ring_state = TRACK_RING_APPROACH;
             status.ring_side = (track_side_t)preview.side;
             status.entry_source = 3;
             approach_jump = preview;
             approach_started_us = stage_started_us = now_us;
+            photo_stage_start_counts = encoder_total_counts;
             photo_entry_frames = 0;
         }
         return;
@@ -813,7 +854,7 @@ static void update_photo_ring(const uint8_t *image, const uint8_t *left, const u
     if (other.type) memset(&entry, 0, sizeof(entry));
     if (entry.type) approach_started_us = now_us;
     photo_entry_frames = photo_track(entry, &photo_entry, photo_entry_frames, rows, cols);
-    if (photo_entry_frames >= TRACK_RING_PHOTO_ENTRY_FRAMES) begin_ring(entry, now_us, 3);
+    if (photo_entry_frames >= profile->entry_frames) begin_ring(entry, now_us, 3);
 }
 
 static void update_ring(const uint8_t *image, const uint8_t *left, const uint8_t *mid,
@@ -991,7 +1032,7 @@ void TrackElements_Process(const uint8_t *image, uint16_t rows, uint16_t cols,
     else if (TRACK_RING_ENABLE && (uint32_t)(now_us - start_us) >= TRACK_STARTUP_US &&
              (!zebra || status.ring_state != TRACK_RING_NORMAL))
         update_ring(image, left, mid, right, rows, cols, now_us);
-    // 先用当前帧判断图像特征和斑马线，再检查计时兜底。
+    // 先用当前帧判断图像特征和斑马线，再检查行程兜底。
     check_photo_turn_fallback(now_us);
     /* 不修改任何图像、边线或中线，普通巡线完全使用扫线输出。 */
 }

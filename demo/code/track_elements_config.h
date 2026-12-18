@@ -8,22 +8,29 @@
 #ifndef TRACK_RING_PHOTO_ENABLE
 #define TRACK_RING_PHOTO_ENABLE 1
 #endif
+/* 以下实拍模式宏为各环岛参数表的默认值。可在下方逐个环岛单独修改。 */
 #define TRACK_RING_PHOTO_PREVIEW_FRAMES 2
 #define TRACK_RING_PHOTO_ENTRY_FRAMES 1
 /* 进入环岛预告后，连续这么久未识别到匹配的预告或入口特征，就退出预告（毫秒）。 */
 #define TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS 6000u
 
-/* 实拍模式兜底等待时间（毫秒），图像先确认时立即打角。设为 0 可关闭对应的兜底。 */
-#ifndef TRACK_RING_PHOTO_ENTRY_FALLBACK_MS
-#define TRACK_RING_PHOTO_ENTRY_FALLBACK_MS 650u // 从进入 PREVIEW 开始，超时则按预告方向入环
+/* 实拍模式兜底行程，两轮实际编码器累计计数的平均值。图像先确认时立即打角。
+ * 初值 3465 对应 82×65% 计数/10 ms 行驶约 650 ms 的名义行程。设为 0 关闭对应兜底。 */
+#ifndef TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS
+#define TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS 3465u // 从进入 PREVIEW 起累计，达到此值按预告方向入环
 #endif
-#ifndef TRACK_RING_PHOTO_EXIT_FALLBACK_MS
-#define TRACK_RING_PHOTO_EXIT_FALLBACK_MS 650u // 从入环打角结束、进入 INSIDE 开始，超时则同向出环
+#ifndef TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS
+#define TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS 3465u // 从入环打角结束、进入 INSIDE 起重新累计，达到此值同向出环
 #endif
 
 /* 入环和出环确认后固定打角的持续时间（毫秒），按时间计时，与轮速无关。 */
-#define TRACK_RING_PHOTO_ENTRY_TURN_MS 550u // 入环打角时间
+#define TRACK_RING_PHOTO_ENTRY_TURN_MS 250u // 入环打角时间
 #define TRACK_RING_PHOTO_EXIT_TURN_MS 500u  // 出环打角时间
+
+/* 进入 INSIDE 时按环岛方向预置一次积分，此后由图像 PID 更新，出环时清零。
+ * 设为 100 表示积分限幅的 100%；0 表示从零积分开始。 */
+#define TRACK_RING_PHOTO_INSIDE_SERVO_I_PERCENT 100 // 舵机积分初值，占角度积分上限的百分比
+#define TRACK_RING_PHOTO_INSIDE_DIFF_I_PERCENT 80   // 差速积分初值，占差速积分上限的百分比
 
 /* 出环白带按二值图像判定，连续行数和宽度差以 188×120 为基准随分辨率缩放。 */
 #define TRACK_RING_PHOTO_EXIT_WHITE_PERCENT 80 // 每行从环岛侧量起的连续白色宽度至少占图像宽度的百分比
@@ -97,6 +104,65 @@
 /* 出口保持结束后，向实时出口引导角度平滑交接的时间。 */
 #define TRACK_RING_BLEND_MS 300u
 
+/* 每圈环岛数量：1 使用第 1 组，2 依次使用第 1、2 组。
+ * 完整出环后才切换下一组，最后一组完成后回到第 1 组；重新发车从第 1 组开始。
+ * 直接将各组等号右侧的默认宏替换为实车参数即可独立调节。
+ * 增加环岛时复制下面一组配置并增加 TRACK_RING_COUNT。 */
+#ifndef TRACK_RING_COUNT
+#define TRACK_RING_COUNT 1
+#endif
+#if TRACK_RING_COUNT < 1 || TRACK_RING_COUNT > 255
+#error "Invalid TRACK_RING_COUNT"
+#endif
+
+#ifndef TRACK_RING_PHOTO_PROFILE_TABLE
+#define TRACK_RING_PHOTO_PROFILE_TABLE                                                                                 \
+    {                                                                                                                  \
+        {                                                                                                              \
+            /* 第 1 个环岛（按发车后的遇见顺序） */                                                                    \
+            .entry_fallback_counts =                                                                                   \
+                TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS, /* 入环兜底：PREVIEW 后的平均编码器计数，0 禁用 */             \
+            .exit_fallback_counts =                                                                                    \
+                TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS,       /* 出环兜底：INSIDE 后的平均编码器计数，0 禁用 */         \
+            .entry_turn_ms = TRACK_RING_PHOTO_ENTRY_TURN_MS, /* 入环固定打角时间（ms） */                              \
+            .exit_turn_ms = TRACK_RING_PHOTO_EXIT_TURN_MS,   /* 出环固定打角时间（ms） */                              \
+            .entry_turn_percent = TRACK_RING_TURN_PERCENT,   /* 入环打角幅度（1~100%，100 为打满） */                  \
+            .exit_turn_percent = TRACK_RING_TURN_PERCENT,    /* 出环打角幅度（1~100%） */                              \
+            .inside_servo_i_percent = TRACK_RING_PHOTO_INSIDE_SERVO_I_PERCENT, /* 环内舵机积分预置百分比（0~100） */   \
+            .inside_diff_i_percent = TRACK_RING_PHOTO_INSIDE_DIFF_I_PERCENT,   /* 环内差速积分预置百分比（0~100） */   \
+            .preview_frames = TRACK_RING_PHOTO_PREVIEW_FRAMES,                 /* 预告确认帧数（2~10） */              \
+            .entry_frames = TRACK_RING_PHOTO_ENTRY_FRAMES,                     /* 入环确认帧数（1~10） */              \
+            .entry_clear_frames = TRACK_RING_ENTRY_CLEAR_FRAMES,               /* 入口特征消失确认帧数 */              \
+            .exit_confirm_frames = TRACK_RING_EXIT_CONFIRM_FRAMES,             /* 出环确认帧数 */                      \
+            .approach_timeout_ms = TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS,       /* 预告超时（ms） */                    \
+            .exit_white_percent = TRACK_RING_PHOTO_EXIT_WHITE_PERCENT,         /* 出环连续白色宽度百分比（60~95） */   \
+            .exit_open_rows = TRACK_RING_PHOTO_EXIT_OPEN_ROWS,                 /* 出环白带最少连续行数（3~20） */      \
+            .exit_width_gain_px = TRACK_RING_PHOTO_EXIT_WIDTH_GAIN_PX, /* 出环中部与近处白带宽度差（像素，5~80） */    \
+        },                                                                                                             \
+        {                                                                                                              \
+            /* 第 2 个环岛（按发车后的遇见顺序） */                                                                    \
+            .entry_fallback_counts =                                                                                   \
+                TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS, /* 入环兜底：PREVIEW 后的平均编码器计数，0 禁用 */             \
+            .exit_fallback_counts =                                                                                    \
+                TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS,       /* 出环兜底：INSIDE 后的平均编码器计数，0 禁用 */         \
+            .entry_turn_ms = TRACK_RING_PHOTO_ENTRY_TURN_MS, /* 入环固定打角时间（ms） */                              \
+            .exit_turn_ms = TRACK_RING_PHOTO_EXIT_TURN_MS,   /* 出环固定打角时间（ms） */                              \
+            .entry_turn_percent = TRACK_RING_TURN_PERCENT,   /* 入环打角幅度（1~100%，100 为打满） */                  \
+            .exit_turn_percent = TRACK_RING_TURN_PERCENT,    /* 出环打角幅度（1~100%） */                              \
+            .inside_servo_i_percent = TRACK_RING_PHOTO_INSIDE_SERVO_I_PERCENT, /* 环内舵机积分预置百分比（0~100） */   \
+            .inside_diff_i_percent = TRACK_RING_PHOTO_INSIDE_DIFF_I_PERCENT,   /* 环内差速积分预置百分比（0~100） */   \
+            .preview_frames = TRACK_RING_PHOTO_PREVIEW_FRAMES,                 /* 预告确认帧数（2~10） */              \
+            .entry_frames = TRACK_RING_PHOTO_ENTRY_FRAMES,                     /* 入环确认帧数（1~10） */              \
+            .entry_clear_frames = TRACK_RING_ENTRY_CLEAR_FRAMES,               /* 入口特征消失确认帧数 */              \
+            .exit_confirm_frames = TRACK_RING_EXIT_CONFIRM_FRAMES,             /* 出环确认帧数 */                      \
+            .approach_timeout_ms = TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS,       /* 预告超时（ms） */                    \
+            .exit_white_percent = TRACK_RING_PHOTO_EXIT_WHITE_PERCENT,         /* 出环连续白色宽度百分比（60~95） */   \
+            .exit_open_rows = TRACK_RING_PHOTO_EXIT_OPEN_ROWS,                 /* 出环白带最少连续行数（3~20） */      \
+            .exit_width_gain_px = TRACK_RING_PHOTO_EXIT_WIDTH_GAIN_PX, /* 出环中部与近处白带宽度差（像素，5~80） */    \
+        },                                                                                                             \
+    }
+#endif
+
 /* 斑马线参数：候选或已确认时抑制环岛触发，保留现有计数/停车行为。 */
 /* 搜索图像下方 55%~90% 高度，120 行图像对应第 66~108 行，含两端。 */
 #define TRACK_ZEBRA_SCAN_TOP_PERCENT 55
@@ -112,10 +178,10 @@
 #define TRACK_ZEBRA_CLEAR_FRAMES 3
 /* 两次计数至少间隔 700 ms，且需先确认离开：重复计数可增大，相邻区域漏计可减小。 */
 #define TRACK_ZEBRA_REARM_US 700000u
-/* 计数在确认进入斑马线区域时发生，停车后保留显示，重新起跑时清零。 */
-/* 0 只检测计数；1 首次确认即请求停车；2 第二次确认请求停车，按实际发车位置选择。 */
-/* ????????????????????? 1? */
-#define TRACK_ZEBRA_STOP_COUNT 0
+/* 斑马线确认时计数，停车后保留，重新起跑时清零。0 关闭本轮斑马线相关停车。 */
+#define TRACK_ZEBRA_STOP_COUNT 1
+/* 1：实拍模式累计达到次数后，等待下一次入环 ENTER 打角结束再停车；0：直接斑马线停车。 */
+#define TRACK_ZEBRA_STOP_AFTER_RING 1
 
 #if TRACK_ZEBRA_SCAN_TOP_PERCENT < 0 || TRACK_ZEBRA_SCAN_TOP_PERCENT >= TRACK_ZEBRA_SCAN_BOTTOM_PERCENT ||             \
     TRACK_ZEBRA_SCAN_BOTTOM_PERCENT >= 100 || TRACK_ZEBRA_MIN_ROWS < 1 || TRACK_ZEBRA_MIN_ROWS > 255 ||                \
@@ -151,7 +217,8 @@
     TRACK_JUMP_V_PX < 1 || TRACK_JUMP_V_PX > 254 || TRACK_EVENT_FRAMES < 1 || TRACK_EVENT_FRAMES > 255 ||              \
     TRACK_ZEBRA_CONFIRM_FRAMES < 1 || TRACK_ZEBRA_CONFIRM_FRAMES > 255 || TRACK_ZEBRA_CLEAR_FRAMES < 1 ||              \
     TRACK_ZEBRA_CLEAR_FRAMES > 255 || TRACK_ZEBRA_STOP_COUNT < 0 || TRACK_ZEBRA_STOP_COUNT > 255 ||                    \
-    TRACK_RING_EXIT_CONFIRM_FRAMES < 1 || TRACK_RING_EXIT_CONFIRM_FRAMES > 255 || TRACK_RING_ENTRY_CLEAR_FRAMES < 1 || \
+    TRACK_ZEBRA_STOP_AFTER_RING < 0 || TRACK_ZEBRA_STOP_AFTER_RING > 1 || TRACK_RING_EXIT_CONFIRM_FRAMES < 1 ||        \
+    TRACK_RING_EXIT_CONFIRM_FRAMES > 255 || TRACK_RING_ENTRY_CLEAR_FRAMES < 1 ||                                       \
     TRACK_RING_ENTRY_CLEAR_FRAMES > 255 || TRACK_RING_RECOVER_FRAMES < 1 || TRACK_RING_RECOVER_FRAMES > 255
 #error "Invalid track element confirmation/count configuration"
 #endif
@@ -160,14 +227,15 @@
     TRACK_RING_PHOTO_PREVIEW_FRAMES > 10 || TRACK_RING_PHOTO_ENTRY_FRAMES < 1 || TRACK_RING_PHOTO_ENTRY_FRAMES > 10 || \
     TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS < 100 || TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS > 60000 ||                      \
     TRACK_RING_PHOTO_ENTRY_TURN_MS < 1 || TRACK_RING_PHOTO_ENTRY_TURN_MS > 2000 ||                                     \
-    TRACK_RING_PHOTO_EXIT_TURN_MS < 1 || TRACK_RING_PHOTO_EXIT_TURN_MS > 2000
+    TRACK_RING_PHOTO_EXIT_TURN_MS < 1 || TRACK_RING_PHOTO_EXIT_TURN_MS > 2000 ||                                       \
+    TRACK_RING_PHOTO_INSIDE_SERVO_I_PERCENT < 0 || TRACK_RING_PHOTO_INSIDE_SERVO_I_PERCENT > 100 ||                    \
+    TRACK_RING_PHOTO_INSIDE_DIFF_I_PERCENT < 0 || TRACK_RING_PHOTO_INSIDE_DIFF_I_PERCENT > 100
 #error "Invalid photo ring configuration"
 #endif
 
-#if TRACK_RING_PHOTO_ENTRY_FALLBACK_MS < 0 ||                                                                          \
-    TRACK_RING_PHOTO_ENTRY_FALLBACK_MS >= TRACK_RING_PHOTO_APPROACH_TIMEOUT_MS ||                                      \
-    TRACK_RING_PHOTO_EXIT_FALLBACK_MS < 0 || TRACK_RING_PHOTO_EXIT_FALLBACK_MS > 60000u
-#error "Invalid photo ring fallback timing"
+#if TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS < 0 || TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS > 0xffffffffu ||              \
+    TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS < 0 || TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS > 0xffffffffu
+#error "Invalid photo ring fallback counts"
 #endif
 
 #if TRACK_RING_PHOTO_EXIT_WHITE_PERCENT < 60 || TRACK_RING_PHOTO_EXIT_WHITE_PERCENT > 95 ||                            \
