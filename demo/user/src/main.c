@@ -253,7 +253,7 @@ static void update_track_speed(float mid_error_px, float far_error_px, float dt,
     float diff_error = 0.0f;
     if (elements->ring_state != TRACK_RING_NORMAL)
     {
-        // 环岛维持限速；INSIDE 的差速由完整有符号中线偏差控制。
+        // 环岛维持限速；INSIDE 使用完整中线偏差，EXIT 使用固定差速。
         scale = MIN(scale, MOTOR_SPEED_RING_PERCENT / 100.0f);
     }
     else if (error_px > MOTOR_SPEED_DIFF_START_PX)
@@ -270,8 +270,9 @@ static void update_track_speed(float mid_error_px, float far_error_px, float dt,
         speed_track_scale = scale;
         if (TRACK_RING_PHOTO_ENABLE && elements->ring_state == TRACK_RING_INSIDE)
             Speed_Diff_Pid_UpdateInside(mid_error_px, dt);
-        else
+        else if (!(TRACK_RING_PHOTO_ENABLE && elements->ring_state == TRACK_RING_EXIT))
             Speed_Diff_Pid_Update(diff_error, dt);
+        // EXIT 的差速由 update_ring_control_state 下发，图像偏差不覆盖它。
     }
     interrupt_global_enable(irq_state);
 }
@@ -400,13 +401,25 @@ static void update_ring_control_state(const track_elements_status_t *elements)
         else if (state >= TRACK_RING_ENTER || last_control_state >= TRACK_RING_ENTER)
         {
             Servo_Pid_Init(servo_pid.outmax);
-            if (last_control_state == TRACK_RING_INSIDE)
-            {
+            if (last_control_state == TRACK_RING_INSIDE || last_control_state == TRACK_RING_EXIT)
                 Speed_Diff_Pid_Reset();
+            if (last_control_state == TRACK_RING_INSIDE)
                 steering_follow_angle = servo_motor_duty_middle;
-            }
         }
         last_control_state = state;
+    }
+    if (TRACK_RING_PHOTO_ENABLE && state == TRACK_RING_EXIT &&
+        speed_target > 0.0f && !elements->stop_requested)
+    {
+        // 出环舵机固定打角期间施加同向固定差速；无新图像时也立即生效。
+        const track_ring_photo_profile_t *profile = TrackElements_RingProfile();
+        float ratio = MIN(profile->exit_diff_percent, MOTOR_SPEED_DIFF_MAX_PERCENT) / 100.0f;
+        if (elements->ring_side == TRACK_SIDE_LEFT)
+            speed_track_diff_ratio = ratio;
+        else if (elements->ring_side == TRACK_SIDE_RIGHT)
+            speed_track_diff_ratio = -ratio;
+        else
+            speed_track_diff_ratio = 0.0f;
     }
     interrupt_global_enable(irq_state);
 }

@@ -17,20 +17,21 @@
 /* 实拍模式兜底行程，两轮实际编码器累计计数的平均值。图像先确认时立即打角。
  * 初值 3465 对应 82×65% 计数/10 ms 行驶约 650 ms 的名义行程。设为 0 关闭对应兜底。 */
 #ifndef TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS
-#define TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS 3465u // 从进入 PREVIEW 起累计，达到此值按预告方向入环
+#define TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS (3465u - 500u) // 从进入 PREVIEW 起累计，达到此值按预告方向入环
 #endif
 #ifndef TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS
 #define TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS 3465u // 从入环打角结束、进入 INSIDE 起重新累计，达到此值同向出环
 #endif
 
 /* 入环和出环确认后固定打角的持续时间（毫秒），按时间计时，与轮速无关。 */
-#define TRACK_RING_PHOTO_ENTRY_TURN_MS 250u // 入环打角时间
-#define TRACK_RING_PHOTO_EXIT_TURN_MS 500u  // 出环打角时间
+#define TRACK_RING_PHOTO_ENTRY_TURN_MS 250u    // 入环打角时间
+#define TRACK_RING_PHOTO_EXIT_TURN_MS 500u     // 出环打角时间
+#define TRACK_RING_PHOTO_EXIT_DIFF_PERCENT 30u // 出环打角期间内轮减速、外轮加速，占基础速度的百分比；0 关闭
 
 /* 进入 INSIDE 时按环岛方向预置一次积分，此后由图像 PID 更新，出环时清零。
  * 设为 100 表示积分限幅的 100%；0 表示从零积分开始。 */
-#define TRACK_RING_PHOTO_INSIDE_SERVO_I_PERCENT 100 // 舵机积分初值，占角度积分上限的百分比
-#define TRACK_RING_PHOTO_INSIDE_DIFF_I_PERCENT 80   // 差速积分初值，占差速积分上限的百分比
+#define TRACK_RING_PHOTO_INSIDE_SERVO_I_PERCENT 100      // 舵机积分初值，占角度积分上限的百分比
+#define TRACK_RING_PHOTO_INSIDE_DIFF_I_PERCENT (80 + 10) // 差速积分初值，占差速积分上限的百分比
 
 /* 出环白带按二值图像判定，连续行数和宽度差以 188×120 为基准随分辨率缩放。 */
 #define TRACK_RING_PHOTO_EXIT_WHITE_PERCENT 80 // 每行从环岛侧量起的连续白色宽度至少占图像宽度的百分比
@@ -123,11 +124,12 @@
             .entry_fallback_counts =                                                                                   \
                 TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS, /* 入环兜底：PREVIEW 后的平均编码器计数，0 禁用 */             \
             .exit_fallback_counts =                                                                                    \
-                TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS,       /* 出环兜底：INSIDE 后的平均编码器计数，0 禁用 */         \
-            .entry_turn_ms = TRACK_RING_PHOTO_ENTRY_TURN_MS, /* 入环固定打角时间（ms） */                              \
-            .exit_turn_ms = TRACK_RING_PHOTO_EXIT_TURN_MS,   /* 出环固定打角时间（ms） */                              \
-            .entry_turn_percent = TRACK_RING_TURN_PERCENT,   /* 入环打角幅度（1~100%，100 为打满） */                  \
-            .exit_turn_percent = TRACK_RING_TURN_PERCENT,    /* 出环打角幅度（1~100%） */                              \
+                TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS,               /* 出环兜底：INSIDE 后的平均编码器计数，0 禁用 */ \
+            .entry_turn_ms = TRACK_RING_PHOTO_ENTRY_TURN_MS,         /* 入环固定打角时间（ms） */                      \
+            .exit_turn_ms = TRACK_RING_PHOTO_EXIT_TURN_MS,           /* 出环固定打角时间（ms） */                      \
+            .entry_turn_percent = TRACK_RING_TURN_PERCENT,           /* 入环打角幅度（1~100%，100 为打满） */          \
+            .exit_turn_percent = TRACK_RING_TURN_PERCENT,            /* 出环打角幅度（1~100%） */                      \
+            .exit_diff_percent = TRACK_RING_PHOTO_EXIT_DIFF_PERCENT, /* 出环差速百分比，受全局差速上限限制 */          \
             .inside_servo_i_percent = TRACK_RING_PHOTO_INSIDE_SERVO_I_PERCENT, /* 环内舵机积分预置百分比（0~100） */   \
             .inside_diff_i_percent = TRACK_RING_PHOTO_INSIDE_DIFF_I_PERCENT,   /* 环内差速积分预置百分比（0~100） */   \
             .preview_frames = TRACK_RING_PHOTO_PREVIEW_FRAMES,                 /* 预告确认帧数（2~10） */              \
@@ -144,11 +146,12 @@
             .entry_fallback_counts =                                                                                   \
                 TRACK_RING_PHOTO_ENTRY_FALLBACK_COUNTS, /* 入环兜底：PREVIEW 后的平均编码器计数，0 禁用 */             \
             .exit_fallback_counts =                                                                                    \
-                TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS,       /* 出环兜底：INSIDE 后的平均编码器计数，0 禁用 */         \
-            .entry_turn_ms = TRACK_RING_PHOTO_ENTRY_TURN_MS, /* 入环固定打角时间（ms） */                              \
-            .exit_turn_ms = TRACK_RING_PHOTO_EXIT_TURN_MS,   /* 出环固定打角时间（ms） */                              \
-            .entry_turn_percent = TRACK_RING_TURN_PERCENT,   /* 入环打角幅度（1~100%，100 为打满） */                  \
-            .exit_turn_percent = TRACK_RING_TURN_PERCENT,    /* 出环打角幅度（1~100%） */                              \
+                TRACK_RING_PHOTO_EXIT_FALLBACK_COUNTS,               /* 出环兜底：INSIDE 后的平均编码器计数，0 禁用 */ \
+            .entry_turn_ms = TRACK_RING_PHOTO_ENTRY_TURN_MS,         /* 入环固定打角时间（ms） */                      \
+            .exit_turn_ms = TRACK_RING_PHOTO_EXIT_TURN_MS,           /* 出环固定打角时间（ms） */                      \
+            .entry_turn_percent = TRACK_RING_TURN_PERCENT,           /* 入环打角幅度（1~100%，100 为打满） */          \
+            .exit_turn_percent = TRACK_RING_TURN_PERCENT,            /* 出环打角幅度（1~100%） */                      \
+            .exit_diff_percent = TRACK_RING_PHOTO_EXIT_DIFF_PERCENT, /* 出环差速百分比，受全局差速上限限制 */          \
             .inside_servo_i_percent = TRACK_RING_PHOTO_INSIDE_SERVO_I_PERCENT, /* 环内舵机积分预置百分比（0~100） */   \
             .inside_diff_i_percent = TRACK_RING_PHOTO_INSIDE_DIFF_I_PERCENT,   /* 环内差速积分预置百分比（0~100） */   \
             .preview_frames = TRACK_RING_PHOTO_PREVIEW_FRAMES,                 /* 预告确认帧数（2~10） */              \
@@ -229,7 +232,8 @@
     TRACK_RING_PHOTO_ENTRY_TURN_MS < 1 || TRACK_RING_PHOTO_ENTRY_TURN_MS > 2000 ||                                     \
     TRACK_RING_PHOTO_EXIT_TURN_MS < 1 || TRACK_RING_PHOTO_EXIT_TURN_MS > 2000 ||                                       \
     TRACK_RING_PHOTO_INSIDE_SERVO_I_PERCENT < 0 || TRACK_RING_PHOTO_INSIDE_SERVO_I_PERCENT > 100 ||                    \
-    TRACK_RING_PHOTO_INSIDE_DIFF_I_PERCENT < 0 || TRACK_RING_PHOTO_INSIDE_DIFF_I_PERCENT > 100
+    TRACK_RING_PHOTO_INSIDE_DIFF_I_PERCENT < 0 || TRACK_RING_PHOTO_INSIDE_DIFF_I_PERCENT > 100 ||                      \
+    TRACK_RING_PHOTO_EXIT_DIFF_PERCENT < 0 || TRACK_RING_PHOTO_EXIT_DIFF_PERCENT >= 100
 #error "Invalid photo ring configuration"
 #endif
 

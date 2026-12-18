@@ -32,7 +32,7 @@
 #define MOTOR2_FORWARD_DIR_LEVEL (GPIO_LOW)
 
 // 巡线调速参数：速度单位为编码器计数/10 ms。
-#define MOTOR_SPEED_STRAIGHT_DEFAULT (90u)  // 直道目标速度，VOFA+ 的 target 可在运行时调整
+#define MOTOR_SPEED_STRAIGHT_DEFAULT (100u) // 直道目标速度，VOFA+ 的 target 可在运行时调整
 #define MOTOR_SPEED_ERROR_DEADBAND_PX (10u) // 中线偏差不超过此值时保持直道速度，单位像素
 #define MOTOR_SPEED_ERROR_FULL_PX (30u)     // 偏差达到此值时用最低弯道速度，单位像素
 #define MOTOR_SPEED_CURVE_PERCENT (70u)     // 最低弯道速度占直道目标的百分比
@@ -45,8 +45,8 @@
 #endif
 
 // 减速前瞻：在舵机取样区域上方提前观察弯道，行号从 0 开始。
-#define MOTOR_SPEED_PREVIEW_START_ROW (30) // 起始行包含
-#define MOTOR_SPEED_PREVIEW_END_ROW (50)   // 结束行不包含
+#define MOTOR_SPEED_PREVIEW_START_ROW (35) // 起始行包含
+#define MOTOR_SPEED_PREVIEW_END_ROW (55)   // 结束行不包含
 
 #if MOTOR_SPEED_PREVIEW_START_ROW < IMG_TRACK_FIRST_ROW(MT9V03X_H) || MOTOR_SPEED_PREVIEW_END_ROW > MT9V03X_H ||       \
     MOTOR_SPEED_PREVIEW_START_ROW >= MOTOR_SPEED_PREVIEW_END_ROW
@@ -57,7 +57,7 @@
 #define MOTOR_SPEED_BRAKE_ENABLE (1)        // 1：开启行驶中主动制动；0：恢复原速度 PID
 #define MOTOR_SPEED_BRAKE_START_ERROR (10u) // 实际速度超过目标多少才反打
 #define MOTOR_SPEED_BRAKE_FULL_ERROR (20u)  // 达到最大反向 PWM 所需的超速量
-#define MOTOR_SPEED_BRAKE_MAX_DUTY (7000u)  // 最大反向制动占空比，3000=30%；按实车逐渐调节
+#define MOTOR_SPEED_BRAKE_MAX_DUTY (8000u)  // 最大反向制动占空比，3000=30%；按实车逐渐调节
 
 #if MOTOR_SPEED_BRAKE_ENABLE < 0 || MOTOR_SPEED_BRAKE_ENABLE > 1 || MOTOR_SPEED_BRAKE_START_ERROR < 0 ||               \
     MOTOR_SPEED_BRAKE_FULL_ERROR <= MOTOR_SPEED_BRAKE_START_ERROR || MOTOR_SPEED_BRAKE_MAX_DUTY < 0 ||                 \

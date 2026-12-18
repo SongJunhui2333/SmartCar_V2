@@ -31,6 +31,7 @@ typedef struct
     uint32_t exit_turn_ms;
     uint32_t entry_turn_percent;
     uint32_t exit_turn_percent;
+    uint32_t exit_diff_percent;
     uint32_t inside_servo_i_percent;
     uint32_t inside_diff_i_percent;
     uint32_t preview_frames;

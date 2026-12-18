@@ -19,7 +19,8 @@ def main():
     helper = source[start:source.index('\nint main(void)', start)]
     board = (demo / 'user/inc/main.h').read_text(encoding='utf-8')
     definitions = '\n'.join(re.search(r'^#define ' + name + r'\b.*$', board, re.M).group(0) for name in (
-        'SERVO_MOTOR_L_MAX', 'SERVO_MOTOR_R_MAX', 'SERVO_MOTOR_FREQ', 'SERVO_MOTOR_DUTY', 'SERVO_DIR'))
+        'SERVO_MOTOR_L_MAX', 'SERVO_MOTOR_R_MAX', 'SERVO_MOTOR_FREQ', 'SERVO_MOTOR_DUTY', 'SERVO_DIR',
+        'MOTOR_SPEED_DIFF_MAX_PERCENT'))
     harness = r'''
 #include "track_elements.h"
 #include <stdio.h>
@@ -52,8 +53,8 @@ static void Servo_Pid_Init(float limit)
 { servo_pid.outmax=limit; servo_pid.out=0.0f; ++pid_resets; }
 static void Servo_Pid_PresetIntegral(float ratio)
 { Servo_Pid_Init(servo_pid.outmax); servo_pid.out=ratio*servo_pid.outmax; }
-static float diff_preset;
-static void Speed_Diff_Pid_Reset(void) { diff_preset=0.0f; }
+static float diff_preset, speed_track_diff_ratio;
+static void Speed_Diff_Pid_Reset(void) { diff_preset=0.0f; speed_track_diff_ratio=0.0f; }
 static void Speed_Diff_Pid_PresetIntegral(float ratio) { diff_preset=ratio; }
 static uint32_t interrupt_global_disable(void) {return 0;}
 static void interrupt_global_enable(uint32_t state) {(void)state;}
@@ -165,12 +166,15 @@ static void pulse_lifecycle(unsigned side,uint32_t start,unsigned index)
     apply_steering_after_tick(TRACK_RING_INSIDE);
     CHECK(writes==start_writes+1 && last_duty==(uint32_t)SERVO_MOTOR_DUTY(exit_turn));
     near_angle(diff_preset,0.0f);
+    near_angle(speed_track_diff_ratio,(side==TRACK_SIDE_LEFT?1.0f:-1.0f)*
+               MIN(profile->exit_diff_percent,MOTOR_SPEED_DIFF_MAX_PERCENT)/100.0f);
     near_angle(servo_pid.out,0.0f);
     clock_us+=profile->exit_turn_ms*1000u;
     status.ring_state=TRACK_RING_NORMAL;
     before=writes;
     apply_steering_after_tick(TRACK_RING_EXIT);
     CHECK(writes==before+1);
+    near_angle(speed_track_diff_ratio,0.0f);
     CHECK(last_duty==(uint32_t)SERVO_MOTOR_DUTY(servo_motor_duty_middle));
     near_angle(command(target),target);
 }

@@ -339,15 +339,17 @@ static void check_inside_integral(void)
         near_angle(servo_pid.out_i,expected_i);
         near_angle(speed_track_diff_ratio,expected_diff);
 
-        /* A normal exit clears both presets; a stop preserves steering integral. */
+        /* Exit replaces the inside differential preset with fixed directional assist. */
         if(side==TRACK_SIDE_LEFT)
         {
             status.ring_state=TRACK_RING_EXIT;
             apply_steering_after_tick(TRACK_RING_INSIDE);
-            near_angle(speed_track_diff_ratio,0.0f);
+            near_angle(speed_track_diff_ratio,
+                       MIN(TrackElements_RingProfile()->exit_diff_percent,MOTOR_SPEED_DIFF_MAX_PERCENT)/100.0f);
             near_angle(servo_pid.out_i,0.0f);
             status.ring_state=TRACK_RING_NORMAL;
             apply_steering_after_tick(TRACK_RING_EXIT);
+            near_angle(speed_track_diff_ratio,0.0f);
         }
         const float before_stop_i=servo_pid.out_i;
         send_command("stop;");
@@ -357,6 +359,61 @@ static void check_inside_integral(void)
     }
     Servo_Pid_Init(old_servo_limit);
     puts("PASS: real servo and differential integral presets, both ring sides, zero and opposite error, no duplicate preload, motor targets, exit reset and steering integral retention on stop.");
+}
+
+static void check_exit_differential(void)
+{
+    if (!TRACK_RING_PHOTO_ENABLE) return;
+    const float dt=0.02f;
+    for (unsigned index=0;index<TRACK_RING_COUNT;++index)
+    {
+        for (unsigned side=TRACK_SIDE_LEFT;side<=TRACK_SIDE_RIGHT;++side)
+        {
+            send_command("target=40;");
+            status.ring_profile_index=index;
+            status.ring_side=(track_side_t)side;
+            status.entry_source=3;
+            status.ring_state=TRACK_RING_INSIDE;
+            update_ring_control_state(&status);
+            update_track_speed(0.0f,0.0f,dt,&status);
+
+            status.ring_state=TRACK_RING_EXIT;
+            apply_steering_after_tick(TRACK_RING_INSIDE);
+            float ratio=MIN(TrackElements_RingProfile()->exit_diff_percent,MOTOR_SPEED_DIFF_MAX_PERCENT)/100.0f;
+            if (side==TRACK_SIDE_RIGHT) ratio=-ratio;
+            near_angle(speed_track_diff_ratio,ratio);
+            // No new image: check the actual independent speed-PID targets in the PIT.
+            speed_filter_initialized=0;tick(0,0);
+            float base=speed_target*speed_track_scale;
+            near_angle(speed_pid_l.last_error+speed_filtered_l,base*(1.0f-ratio));
+            near_angle(speed_pid_r.last_error+speed_filtered_r,base*(1.0f+ratio));
+
+            // Images and even opposing midline error cannot override exit assist.
+            for (int error=-50;error<=50;error+=50)
+            {
+                update_ring_control_state(&status);
+                update_track_speed((float)error,0.0f,dt,&status);
+                near_angle(speed_track_diff_ratio,ratio);
+            }
+            // End EXIT without waiting for a new image; both wheel targets equalize.
+            status.ring_state=TRACK_RING_NORMAL;
+            apply_steering_after_tick(TRACK_RING_EXIT);
+            near_angle(speed_track_diff_ratio,0.0f);
+            speed_filter_initialized=0;tick(0,0);
+            near_angle(speed_pid_l.last_error+speed_filtered_l,speed_pid_r.last_error+speed_filtered_r);
+
+            // A subsequent exit can be cancelled by stop without residual differential.
+            status.ring_state=TRACK_RING_EXIT;
+            update_ring_control_state(&status);
+            near_angle(speed_track_diff_ratio,ratio);
+            send_command("stop;");
+            update_ring_control_state(&status);
+            near_angle(speed_track_diff_ratio,0.0f);
+            tick(0,0);
+            CHECK(motor_duty[0]==0&&motor_duty[1]==0);
+        }
+    }
+    puts("PASS: exit directional differential, both ring sides and profiles, no-frame entry/release, PID targets, image independence and stop.");
 }
 
 static void check_far_speed_preview(void)
@@ -743,6 +800,7 @@ int main(void)
     check_encoder_accumulation();
     check_track_speed();
     check_inside_integral();
+    check_exit_differential();
     check_far_speed_preview();
     check_track_differential();
     check_differential_tuning();
